@@ -24,6 +24,11 @@ foreach ($item in @(@('osx-x64', 'Intel-x64', '07-00-00-01'), @('osx-arm64', 'Ap
     $dmg = Join-Path $root "artifacts/ShareCon-macOS-$label.dmg"
     & $seven t $dmg | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DMG integrity failed: $dmg" }
+    $details = & $seven l -slt $dmg
+    $modeEntry = $details | Select-String -SimpleMatch 'Path = ShareCon\ShareCon.app\Contents\MacOS\ShareCon.App' -Context 0,8 | Select-Object -First 1
+    if (-not $modeEntry -or -not ($modeEntry.Context.PostContext -contains 'Mode = -rwxr-xr-x')) {
+        throw "Apphost executable mode is missing in $dmg"
+    }
     $extract = [IO.Path]::GetFullPath((Join-Path $root ".tmp/dmg-verify-$rid"))
     $safeRoot = [IO.Path]::GetFullPath((Join-Path $root '.tmp')) + [IO.Path]::DirectorySeparatorChar
     if (-not $extract.StartsWith($safeRoot, [StringComparison]::OrdinalIgnoreCase)) { throw "Unsafe verification path: $extract" }
