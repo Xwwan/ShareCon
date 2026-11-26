@@ -150,6 +150,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         var data = Marshal.PtrToStructure<MsllHookStruct>(lParam);
         if ((data.Flags & LlmfhInjected) != 0) return CallNextHookEx(_mouseHook, code, wParam, lParam);
         var message = wParam.ToInt32();
+        bool wasRemote = Volatile.Read(ref _remoteActive) != 0;
         if (message == WmMouseMove && Volatile.Read(ref _warpPending) != 0)
         {
             Volatile.Write(ref _warpPending, 0);
@@ -172,8 +173,8 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
                 else _physicalButtons.Remove(button);
             }
         }
-        var dx = data.Point.X - (Volatile.Read(ref _remoteActive) != 0 ? _anchorX : _lastX);
-        var dy = data.Point.Y - (Volatile.Read(ref _remoteActive) != 0 ? _anchorY : _lastY);
+        var dx = data.Point.X - (wasRemote ? _anchorX : _lastX);
+        var dy = data.Point.Y - (wasRemote ? _anchorY : _lastY);
         InputEvent? input = message switch
         {
             WmMouseMove => New(InputKind.Move, data.Point.X, data.Point.Y, dx, dy),
@@ -189,10 +190,14 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
             WmMouseHWheel => New(InputKind.Wheel, dx: (short)(data.MouseData >> 16) / 120.0),
             _ => null
         };
-        if (message == WmMouseMove && Volatile.Read(ref _remoteActive) == 0)
+        if (message == WmMouseMove && !wasRemote)
         { _lastX = data.Point.X; _lastY = data.Point.Y; }
         if (input is { } e) SafeDispatch(e);
-        return Volatile.Read(ref _remoteActive) != 0 ? new IntPtr(1) : CallNextHookEx(_mouseHook, code, wParam, lParam);
+        // An event that returned from remote control must not reach Windows after
+        // ShareCon has injected its edge position, or it can move the cursor back
+        // to the local center anchor.
+        return wasRemote || Volatile.Read(ref _remoteActive) != 0
+            ? new IntPtr(1) : CallNextHookEx(_mouseHook, code, wParam, lParam);
     }
 
     private IntPtr KeyCallback(int code, IntPtr wParam, IntPtr lParam)

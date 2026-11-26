@@ -219,7 +219,8 @@ public sealed class ShareConService : IAsyncDisposable
                 throw new AuthenticationException("不能与本机配对");
             lock (_gate)
             {
-                SavePeerLocked(handshake.Remote, hostname, handshake.Remote.ListenPort, handshake.SharedSecret);
+                SavePeerLocked(handshake.Remote, hostname, handshake.Remote.ListenPort,
+                    handshake.SharedSecret, pairInitiator: true);
                 RegisterSessionLocked(client, handshake);
             }
         }
@@ -357,7 +358,8 @@ public sealed class ShareConService : IAsyncDisposable
                     _pairCode = null;
                     _pairCodeExpires = DateTimeOffset.MinValue;
                     var host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
-                    SavePeerLocked(handshake.Remote, host, handshake.Remote.ListenPort, handshake.SharedSecret);
+                    SavePeerLocked(handshake.Remote, host, handshake.Remote.ListenPort,
+                        handshake.SharedSecret, pairInitiator: false);
                 }
                 else
                 {
@@ -365,7 +367,7 @@ public sealed class ShareConService : IAsyncDisposable
                     peer.Host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
                     UpdatePeerLocked(peer, handshake.Remote);
                 }
-                RegisterSessionLocked(client, handshake);
+                RegisterSessionLocked(client, handshake, bootstrapLegacy: mode != 1);
             }
         }
         catch (Exception ex)
@@ -375,7 +377,8 @@ public sealed class ShareConService : IAsyncDisposable
         }
     }
 
-    private void SavePeerLocked(DeviceHello hello, string host, int port, byte[] secret)
+    private void SavePeerLocked(DeviceHello hello, string host, int port, byte[] secret,
+        bool pairInitiator)
     {
         var peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == hello.DeviceId);
         if (peer is null)
@@ -390,6 +393,10 @@ public sealed class ShareConService : IAsyncDisposable
         peer.Host = host;
         peer.Port = port;
         peer.Secret = Convert.ToBase64String(secret);
+        // A new pair starts with the initiator's placement. The receiver will
+        // mirror it as soon as the authenticated session carries the snapshot.
+        peer.LayoutRevision = pairInitiator ? 1 : 0;
+        peer.LayoutWriterId = pairInitiator ? _settings.DeviceId : "";
         UpdatePeerLocked(peer, hello);
     }
 
@@ -405,12 +412,26 @@ public sealed class ShareConService : IAsyncDisposable
         if (!_switch.IsRemote) RebuildTopologyLocked();
     }
 
-    private void RegisterSessionLocked(TcpClient client, ChannelHandshake handshake)
+    private void RegisterSessionLocked(TcpClient client, ChannelHandshake handshake,
+        bool bootstrapLegacy = true)
     {
         if (_sessions.TryGetValue(handshake.Remote.DeviceId, out var prior)) prior.Close();
-        var session = new PeerSession(client, handshake, OnRemoteInput, OnSessionClosed);
+        var peer = _settings.Peers.First(p => p.DeviceId == handshake.Remote.DeviceId);
+        // Existing settings did not have a revision. Pick one deterministic
+        // side so the first reconnect converges without two rev-1 snapshots.
+        if (bootstrapLegacy && peer.LayoutRevision == 0 &&
+            string.CompareOrdinal(_settings.DeviceId, peer.DeviceId) < 0)
+        {
+            peer.LayoutRevision = 1;
+            peer.LayoutWriterId = _settings.DeviceId;
+            _store.Save(_settings);
+        }
+        var session = new PeerSession(client, handshake, OnRemoteInput, OnRemoteLayout, OnSessionClosed);
         _sessions[handshake.Remote.DeviceId] = session;
         session.Start();
+        if (peer.LayoutRevision > 0)
+            session.QueueLayout(new LayoutUpdate(LayoutUpdate.CurrentVersion,
+                peer.X, peer.Y, peer.LayoutRevision, peer.LayoutWriterId));
     }
 
     private void HandlePhysicalInput(InputEvent input)
@@ -522,6 +543,31 @@ public sealed class ShareConService : IAsyncDisposable
         }
     }
 
+    private void OnRemoteLayout(PeerSession session, LayoutUpdate update)
+    {
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(session.Remote.DeviceId, out var current) || current != session)
+                return;
+            if (update.WriterId != _settings.DeviceId && update.WriterId != session.Remote.DeviceId)
+                throw new InvalidDataException("Layout writer does not belong to the paired devices");
+            var peer = _settings.Peers.First(p => p.DeviceId == session.Remote.DeviceId);
+            int order = update.Revision.CompareTo(peer.LayoutRevision);
+            if (order == 0)
+                order = string.CompareOrdinal(update.WriterId, peer.LayoutWriterId);
+            if (order <= 0) return;
+            double x = -update.X, y = -update.Y;
+            bool moved = peer.X != x || peer.Y != y;
+            if (moved) ReturnHomeLocked();
+            peer.X = x;
+            peer.Y = y;
+            peer.LayoutRevision = update.Revision;
+            peer.LayoutWriterId = update.WriterId;
+            _store.Save(_settings);
+            if (moved) RebuildTopologyLocked();
+        }
+    }
+
     private void OnSessionClosed(PeerSession session)
     {
         lock (_gate)
@@ -535,11 +581,29 @@ public sealed class ShareConService : IAsyncDisposable
 
     private void ReturnHomeLocked()
     {
-        if (_switch.IsRemote)
-            ReleaseHeldOnPeerLocked(_switch.ActiveDeviceId, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        _switch.ReturnHome();
+        bool wasRemote = _switch.IsRemote;
+        long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (wasRemote)
+            ReleaseHeldOnPeerLocked(_switch.ActiveDeviceId, timestamp);
+        var home = _switch.ReturnHome();
         _platform.SetRemoteActive(false);
-        _lastLocalX = _lastLocalY = null;
+        if (wasRemote)
+        {
+            double x = _localMinX + home.PixelX;
+            double y = _localMinY + home.PixelY;
+            try
+            {
+                _platform.Inject(new InputEvent(InputKind.Move, x, y, 0, 0, 0, timestamp));
+                _lastLocalX = x;
+                _lastLocalY = y;
+            }
+            catch (Exception ex)
+            {
+                _lastLocalX = _lastLocalY = null;
+                Console.Error.WriteLine($"本机指针恢复失败：{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        else _lastLocalX = _lastLocalY = null;
     }
 
     public void EmergencyReturn()
@@ -569,11 +633,18 @@ public sealed class ShareConService : IAsyncDisposable
         {
             var peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == deviceId)
                 ?? throw new ArgumentException("未知设备");
+            if (peer.LayoutRevision >= long.MaxValue - 1)
+                throw new InvalidOperationException("布局版本计数已用尽");
             ReturnHomeLocked();
             peer.X = x;
             peer.Y = y;
+            peer.LayoutRevision = Math.Max(1, peer.LayoutRevision + 1);
+            peer.LayoutWriterId = _settings.DeviceId;
             _store.Save(_settings);
             RebuildTopologyLocked();
+            if (_sessions.TryGetValue(deviceId, out var session) && !session.IsClosed)
+                session.QueueLayout(new LayoutUpdate(LayoutUpdate.CurrentVersion,
+                    x, y, peer.LayoutRevision, peer.LayoutWriterId));
         }
     }
 

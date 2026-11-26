@@ -301,6 +301,8 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
             if (QuartzNative.CGEventGetIntegerValueField(eventRef, QuartzNative.SourceUserData) == OwnEventMarker)
                 return eventRef;
 
+            bool wasRemote = Volatile.Read(ref _remoteActive) != 0;
+
             if (type == KeyDown && QuartzNative.CGEventGetIntegerValueField(eventRef, QuartzNative.KeyboardKeycode) == 53 &&
                 (QuartzNative.CGEventGetFlags(eventRef) & EmergencyFlags) == EmergencyFlags)
             {
@@ -310,7 +312,9 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
 
             if (TryTranslate(type, eventRef, out InputEvent input))
                 _onInput?.Invoke(input);
-            return Volatile.Read(ref _remoteActive) != 0 ? IntPtr.Zero : eventRef;
+            // The event that crosses back home must remain suppressed after the
+            // service posts the mapped edge position.
+            return wasRemote || Volatile.Read(ref _remoteActive) != 0 ? IntPtr.Zero : eventRef;
         }
         catch
         {

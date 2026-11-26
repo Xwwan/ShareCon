@@ -1,18 +1,36 @@
 using System.Collections.Generic;
 using System.Net.Sockets;
+using System.Text.Json;
 using ShareCon.Core;
 
 namespace ShareCon.App;
 
+/// <summary>A pairwise position: the receiver is at (X,Y) in the writer's layout.</summary>
+public sealed record LayoutUpdate(int Version, double X, double Y, long Revision, string WriterId)
+{
+    public const int CurrentVersion = 1;
+
+    public void Validate()
+    {
+        if (Version != CurrentVersion || !double.IsFinite(X) || !double.IsFinite(Y) ||
+            Math.Abs(X) > 100000 || Math.Abs(Y) > 100000 || Revision < 1 || Revision == long.MaxValue ||
+            string.IsNullOrWhiteSpace(WriterId) || WriterId.Length > 128 ||
+            WriterId.Any(char.IsControl))
+            throw new InvalidDataException("Invalid layout update");
+    }
+}
+
 /// <summary>One authenticated connection. A dedicated worker sends input; the hook never performs I/O.</summary>
 public sealed class PeerSession : IDisposable
 {
+    private readonly record struct Outbound(InputEvent? Input, LayoutUpdate? Layout);
     private readonly TcpClient _client;
     private readonly SecureChannel _channel;
     private readonly Action<PeerSession, InputEvent> _onInput;
+    private readonly Action<PeerSession, LayoutUpdate> _onLayout;
     private readonly Action<PeerSession> _onClosed;
     private readonly object _queueLock = new();
-    private readonly Queue<InputEvent> _reliable = new();
+    private readonly Queue<Outbound> _reliable = new();
     private readonly SemaphoreSlim _signal = new(0, 1);
     private readonly CancellationTokenSource _stop = new();
     private InputEvent? _latestMove;
@@ -22,13 +40,15 @@ public sealed class PeerSession : IDisposable
     private Task? _sendTask;
 
     public PeerSession(TcpClient client, ChannelHandshake handshake,
-        Action<PeerSession, InputEvent> onInput, Action<PeerSession> onClosed)
+        Action<PeerSession, InputEvent> onInput,
+        Action<PeerSession, LayoutUpdate> onLayout, Action<PeerSession> onClosed)
     {
         _client = client;
         _channel = handshake.Channel;
         Remote = handshake.Remote;
         Capabilities = handshake.Capabilities;
         _onInput = onInput;
+        _onLayout = onLayout;
         _onClosed = onClosed;
         _client.NoDelay = true;
     }
@@ -49,13 +69,32 @@ public sealed class PeerSession : IDisposable
         if (!Allows(Capabilities.LocalToRemote, input)) return false;
         lock (_queueLock)
         {
+            if (IsClosed) return false;
             if (input.Kind == InputKind.Move) _latestMove = input;
             else
             {
-                if (_latestMove is { } move) { _reliable.Enqueue(move); _latestMove = null; }
-                _reliable.Enqueue(input);
+                if (_latestMove is { } move) { _reliable.Enqueue(new(move, null)); _latestMove = null; }
+                _reliable.Enqueue(new(input, null));
             }
             // Never drop a key-up or mouse-up. Close instead; the receiver releases all presses.
+            if (_reliable.Count > 4096) { Close(); return false; }
+            if (_signal.CurrentCount == 0) _signal.Release();
+        }
+        return true;
+    }
+
+    public bool QueueLayout(LayoutUpdate update)
+    {
+        ArgumentNullException.ThrowIfNull(update);
+        update.Validate();
+        if (IsClosed) return false;
+        lock (_queueLock)
+        {
+            if (IsClosed) return false;
+            // Preserve input order across layout changes; movement queued before
+            // this update uses the previous topology.
+            if (_latestMove is { } move) { _reliable.Enqueue(new(move, null)); _latestMove = null; }
+            _reliable.Enqueue(new(null, update));
             if (_reliable.Count > 4096) { Close(); return false; }
             if (_signal.CurrentCount == 0) _signal.Release();
         }
@@ -80,14 +119,22 @@ public sealed class PeerSession : IDisposable
                     throw new IOException("Peer heartbeat timed out");
                 while (true)
                 {
-                    InputEvent? input;
+                    Outbound? outbound;
                     lock (_queueLock)
                     {
-                        if (_reliable.Count != 0) input = _reliable.Dequeue();
-                        else { input = _latestMove; _latestMove = null; }
+                        if (_reliable.Count != 0) outbound = _reliable.Dequeue();
+                        else if (_latestMove is { } move)
+                        {
+                            outbound = new(move, null);
+                            _latestMove = null;
+                        }
+                        else outbound = null;
                     }
-                    if (input is null) break;
-                    await _channel.SendInputAsync(input.Value, _stop.Token);
+                    if (outbound is null) break;
+                    if (outbound.Value.Input is { } input)
+                        await _channel.SendInputAsync(input, _stop.Token);
+                    else if (outbound.Value.Layout is { } layout)
+                        await _channel.SendControlAsync(new { type = "layout", layout }, _stop.Token);
                 }
                 if (Environment.TickCount64 - _lastPing >= 2000)
                 {
@@ -115,6 +162,29 @@ public sealed class PeerSession : IDisposable
                         throw new InvalidDataException("Peer sent unsupported input capability");
                     _onInput(this, input);
                 }
+                else if (frame.Type == FrameType.Control)
+                {
+                    JsonElement control = frame.ReadControl<JsonElement>();
+                    if (control.ValueKind != JsonValueKind.Object ||
+                        !control.TryGetProperty("type", out var type) ||
+                        type.ValueKind != JsonValueKind.String)
+                        throw new InvalidDataException("Invalid control message");
+                    switch (type.GetString())
+                    {
+                        case "ping":
+                            break;
+                        case "layout":
+                            if (!control.TryGetProperty("layout", out var payload))
+                                throw new InvalidDataException("Missing layout payload");
+                            var update = payload.Deserialize<LayoutUpdate>()
+                                ?? throw new InvalidDataException("Empty layout payload");
+                            update.Validate();
+                            _onLayout(this, update);
+                            break;
+                        default:
+                            throw new InvalidDataException("Unknown control message");
+                    }
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -124,7 +194,7 @@ public sealed class PeerSession : IDisposable
             Close();
             if (_sendTask is not null) await _sendTask;
             await _channel.DisposeAsync();
-            _signal.Dispose();
+            lock (_queueLock) _signal.Dispose();
             _stop.Dispose();
         }
     }

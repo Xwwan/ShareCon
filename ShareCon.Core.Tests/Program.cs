@@ -51,8 +51,35 @@ await Run("different resolution and scale mapping", () =>
     Near(1080, step.PixelY, 1);
     step = state.Move(-10, 0);
     Check(step.Switched && !step.IsRemote && step.DeviceId == "a");
+    Near(1915, step.PixelX, 1);
+    Near(540, step.PixelY, 1);
     step = state.ReturnHome();
     Check(!step.IsRemote);
+    Near(1915, step.PixelX, 1);
+    Near(540, step.PixelY, 1);
+    return Task.CompletedTask;
+});
+await Run("forced return restores last home edge", () =>
+{
+    var topology = new ScreenTopology(new[]
+    {
+        new ScreenNode("home", "home", 0, 0, 1000, 800, 1000, 800),
+        new ScreenNode("right", "right", 1000, 0, 1000, 800, 1000, 800),
+        new ScreenNode("left", "left", -1000, 0, 1000, 800, 1000, 800)
+    });
+    var state = new SwitchStateMachine(topology, "home", 995, 231);
+    Check(state.Move(15, 0).IsRemote);
+    state.Move(100, 200); // A forced return must use the home exit edge, not the remote position.
+    var returned = state.ReturnHome();
+    Check(returned.Switched && !returned.IsRemote);
+    Near(999, returned.PixelX, 0.1);
+    Near(231, returned.PixelY, 0.1);
+
+    state.SetLocalPosition(3, 333);
+    Check(state.Move(-8, 0).IsRemote);
+    returned = state.ReturnHome();
+    Near(0, returned.PixelX, 0.1);
+    Near(333, returned.PixelY, 0.1);
     return Task.CompletedTask;
 });
 await Run("gap does not switch", () =>

@@ -86,6 +86,8 @@ public sealed class SwitchStateMachine
     private readonly string _homeDeviceId;
     private double _layoutX;
     private double _layoutY;
+    private double _lastHomeExitPixelX;
+    private double _lastHomeExitPixelY;
 
     public string ActiveScreenId { get; private set; }
     public string ActiveDeviceId => _topology.Get(ActiveScreenId).DeviceId;
@@ -100,6 +102,9 @@ public sealed class SwitchStateMachine
         ActiveScreenId = homeScreenId;
         (_layoutX, _layoutY) = topology.ToLayout(homeScreenId, initialPixelX, initialPixelY);
         ClampToCurrent();
+        var initial = Current(false);
+        _lastHomeExitPixelX = initial.PixelX;
+        _lastHomeExitPixelY = initial.PixelY;
     }
 
     public SwitchStep SetLocalPosition(double pixelX, double pixelY)
@@ -143,6 +148,9 @@ public sealed class SwitchStateMachine
             var neighbor = _topology.Neighbor(ActiveScreenId, crossing, crossingX, crossingY);
             if (neighbor is not null)
             {
+                if (ActiveScreenId == _homeScreenId)
+                    (_lastHomeExitPixelX, _lastHomeExitPixelY) =
+                        _topology.ToPixels(_homeScreenId, crossingX, crossingY);
                 ActiveScreenId = neighbor.ScreenId;
                 switched = true;
                 // Preserve any overshoot so moving across the edge feels continuous.
@@ -163,11 +171,13 @@ public sealed class SwitchStateMachine
     public SwitchStep ReturnHome(double pixelX = double.NaN, double pixelY = double.NaN)
     {
         bool switched = ActiveScreenId != _homeScreenId;
+        var fallback = switched
+            ? (_lastHomeExitPixelX, _lastHomeExitPixelY)
+            : (Current(false).PixelX, Current(false).PixelY);
         ActiveScreenId = _homeScreenId;
-        var home = _topology.Get(_homeScreenId);
         (_layoutX, _layoutY) = _topology.ToLayout(_homeScreenId,
-            double.IsNaN(pixelX) ? home.PixelWidth / 2.0 : pixelX,
-            double.IsNaN(pixelY) ? home.PixelHeight / 2.0 : pixelY);
+            double.IsNaN(pixelX) ? fallback.Item1 : pixelX,
+            double.IsNaN(pixelY) ? fallback.Item2 : pixelY);
         ClampToCurrent();
         return Current(switched);
     }

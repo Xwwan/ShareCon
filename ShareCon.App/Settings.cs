@@ -15,6 +15,8 @@ public sealed class PeerConfig
     public double Scale { get; set; } = 1;
     public double X { get; set; }
     public double Y { get; set; }
+    public long LayoutRevision { get; set; }
+    public string LayoutWriterId { get; set; } = "";
     public string Secret { get; set; } = "";
 }
 
@@ -52,6 +54,13 @@ public sealed class SettingsStore
         if (!Guid.TryParse(settings.DeviceId, out _) || settings.Peers is null ||
             settings.ListenPort is < 1 or > 65535)
             throw new InvalidDataException("Invalid settings file");
+        if (settings.Peers.Any(p => p is null || p.LayoutRevision < 0 ||
+            p.LayoutRevision == long.MaxValue ||
+            (p.LayoutRevision > 0 && string.IsNullOrWhiteSpace(p.LayoutWriterId)) ||
+            p.LayoutWriterId is null || p.LayoutWriterId.Length > 128 ||
+            !double.IsFinite(p.X) || !double.IsFinite(p.Y) ||
+            Math.Abs(p.X) > 100000 || Math.Abs(p.Y) > 100000))
+            throw new InvalidDataException("Invalid peer layout settings");
         return settings;
     }
 

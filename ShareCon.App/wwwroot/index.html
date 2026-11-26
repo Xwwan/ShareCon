@@ -117,9 +117,9 @@
     <div class="grid">
       <div class="stack">
         <section class="panel" aria-labelledby="layout-title">
-          <div class="panel-head"><div><h3 id="layout-title">屏幕布局</h3><p>拖动已配对的设备，使相邻屏幕边缘贴合</p></div><div class="layout-actions"><button id="save-layout" class="primary" type="button" disabled>保存布局</button></div></div>
+          <div class="panel-head"><div><h3 id="layout-title">屏幕布局</h3><p>拖动已配对设备并保存，相对位置会同步到对应设备</p></div><div class="layout-actions"><button id="save-layout" class="primary" type="button" disabled>保存布局</button></div></div>
           <div id="layout-viewport" class="layout-viewport" aria-label="屏幕布局编辑区域"><div id="layout-canvas" class="layout-canvas"></div></div>
-          <div class="layout-foot"><strong>操作提示：</strong>深色卡片是本机。拖动浅色卡片后保存；布局会随设备位置扩展，可用滚动条查看远处设备。键鼠切换仅在屏幕边缘相接时发生。</div>
+          <div class="layout-foot"><strong>操作提示：</strong>深色卡片始终是本机。保存后，对端会以自己的屏幕为原点显示镜像后的相对位置：例如本机看到对端在右侧，对端会看到本机在左侧。离线设备重连后同步；仅在屏幕边缘相接时切换键鼠。</div>
         </section>
         <section class="panel" aria-labelledby="discovery-title">
           <div class="panel-head"><div><h3 id="discovery-title">局域网设备</h3><p>发现结果尚未验证身份，输入对方配对码后才能连接</p></div><span id="discovery-badge" class="badge">搜索中</span></div>
@@ -531,7 +531,7 @@
             await request("/api/layout", { deviceId, x: position.x, y: position.y });
             state.dirty.delete(deviceId);
           }
-          toast("屏幕布局已保存");
+          toast("布局已保存，正在同步；离线设备重连后同步");
           await refresh();
         } catch (error) { toast(error.message || "布局保存失败", true); }
         finally { state.working = false; $("save-layout").disabled = state.dirty.size === 0; }
