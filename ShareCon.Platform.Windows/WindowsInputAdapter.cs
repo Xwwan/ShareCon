@@ -154,7 +154,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         {
             Volatile.Write(ref _warpPending, 0);
             if (data.Point.X == _anchorX && data.Point.Y == _anchorY)
-                return new IntPtr(1);
+                return CallNextHookEx(_mouseHook, code, wParam, lParam);
         }
         if (message is WmLButtonDown or WmLButtonUp or WmRButtonDown or WmRButtonUp or
             WmMButtonDown or WmMButtonUp or WmXButtonDown or WmXButtonUp)

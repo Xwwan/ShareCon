@@ -1,0 +1,61 @@
+# ShareCon
+
+ShareCon 让接在一台 Windows 11 或 macOS 设备上的键鼠控制同一局域网内的其他设备。每台设备仍显示自己的桌面。把设备屏幕拖到相邻边缘后，鼠标越过边缘时，指针和键盘输入转到目标设备；越过反向边缘可返回本机。
+
+首版包括鼠标移动、五键点击、拖拽、横纵滚轮、常见键盘按键与 Ctrl/Command 快捷键转换、不同分辨率与缩放映射、断线重连、按键释放、紧急切回，以及浏览器中的配对、布局、权限和状态界面。文本输入法合成和触摸能力在协议中声明为 **不支持**。
+
+> 当前仓库已在 Windows 11 的非交互工具会话完成构建与自动化测试。该会话无法访问桌面输入，且没有 Mac 实机；真实键鼠控制和 Mac 运行仍须按下文两机步骤验收。[实际验证记录](docs/验证与选型.md)
+
+## Windows 11 构建与运行
+
+安装 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)。在仓库根目录运行：
+
+```powershell
+dotnet publish ShareCon.App/ShareCon.App.csproj -c Release -r win-x64 --self-contained false -o artifacts/win-x64 --source .
+./artifacts/win-x64/ShareCon.App.exe
+```
+
+也可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1` 构建。首次运行会在浏览器打开 `http://127.0.0.1:43821`。输入通信使用 TCP 43822；Windows 防火墙应允许该程序在**专用网络**接受连接。请从已登录的交互桌面运行，不要作为 Windows 服务运行。高权限窗口、UAC 安全桌面及锁屏界面不受支持。
+
+## macOS 构建与运行
+
+在 macOS 14 或更新版本安装 .NET 10 SDK，在仓库根目录运行：
+
+```bash
+dotnet publish ShareCon.App/ShareCon.App.csproj -c Release -r osx-arm64 --self-contained false -o artifacts/osx-arm64 --source .
+./artifacts/osx-arm64/ShareCon.App
+```
+
+Intel Mac 把 RID 改成 `osx-x64`。`bash packaging/macos/build.sh` 可制作一个固定路径的本地 `.app` 包，并用本机临时签名。首次启动后，在“系统设置 → 隐私与安全性 → 输入监控”和“辅助功能”中允许实际运行的 ShareCon 程序；授权后可能需要重启。管理页有权限检查与引导。换路径、重新签名或重新打包可能需要重新授权。对外分发需要开发者签名和公证；本仓库不包含签名密钥。
+
+## 配对和使用
+
+1. 两端连入可互访的局域网，分别启动 ShareCon。管理页显示本机 IP；默认服务端口为 TCP 43822。
+2. 在接收配对的一端点“生成配对码”，五分钟内在另一端输入该端 IP 和 22 字符配对码。配对码成功使用后失效。
+3. 在两端管理页拖动设备卡片，使对应边缘相接并保存布局。屏幕尺寸按物理像素与系统缩放换算，拖动时显示实际分辨率。
+4. 从装有键鼠的设备把鼠标移过边缘。连接断开后最多约十秒检测并切回本机，随后自动重连；重新连接不会自动抢走本机输入。
+5. 紧急切回：Windows 按 **Ctrl+Alt+Shift+F12**，macOS 按 **Command+Option+Shift+Escape**，或点管理页“紧急切回”。该操作断开会话并释放 ShareCon 注入的按键。
+
+配对后的共享密钥只保存在各设备用户配置目录内，不写入仓库。Windows 位于 `%APPDATA%\ShareCon\sharecon.settings.json`；macOS 位于当前用户应用数据目录下的 `ShareCon/sharecon.settings.json`，文件权限限制为用户读写。不要把该文件复制到公共位置。
+
+## 自动化测试
+
+```powershell
+dotnet run --project ShareCon.Core.Tests -c Release
+dotnet run --project ShareCon.Platform.Mac.Tests -c Release
+dotnet run --project ShareCon.App.Tests -c Release
+dotnet run --project ShareCon.Core.Tests -c Release -- --benchmark
+```
+
+第一组验证协议、认证加密、能力协商、坐标及切换；第二组验证 Mac HID 映射纯函数；第三组用两个实际 TCP 服务和模拟输入平台验证配对、切换、拖拽、滚轮、快捷键、断线及紧急切回。基准只测本机加密 TCP 回环，**不能当作两机键鼠输入延迟**。
+
+## 两机验收
+
+1. 使用一台 Windows 11 与一台 macOS 设备，分别在交互登录会话中启动，确认两端权限均为“已就绪/已允许”；记录系统版本、分辨率、缩放、网络与构建命令。
+2. 从 Windows 控制 Mac：把 Mac 放在 Windows 右侧，测试连续移动、左/右/中键、拖拽窗口、纵横滚轮、字母数字、Shift/Alt、Ctrl+C/V/A/Z；确认 Mac 上分别表现为 Command 快捷键。沿反向边缘返回。
+3. 从 Mac 控制 Windows：反向排列，重复上一步，确认 Command+C/V/A/Z 转为 Windows Ctrl 快捷键。
+4. 将两端设置为不同分辨率与缩放（例如 2560×1440 150% 和 1920×1080 100%），从相邻边缘上、中、下三个位置往返，确认坐标没有明显跳跃；多显示器场景另测。
+5. 远端按住按键及拖拽时断开 Wi-Fi、退出对端进程，再恢复网络。确认本机输入返回、远端没有卡住的键/鼠标键、自动重连后再次越界可用。再分别用热键和管理页紧急切回。
+6. 真实输入延迟应以同一台高速摄影设备同时拍到物理按键/鼠标与目标响应，采样至少 100 次并报告 p50/p95；同时用任务管理器和活动监视器记录空闲及持续移动时的 CPU/内存。不要用两机未同步的系统时间相减。
+
+技术边界、协议和未来平台接口见 [架构说明](docs/架构与协议.md)。

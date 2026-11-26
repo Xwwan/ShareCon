@@ -18,6 +18,7 @@ public sealed class ShareConService : IAsyncDisposable
     private readonly HashSet<int> _heldKeys = [];
     private readonly HashSet<int> _heldButtons = [];
     private readonly CancellationTokenSource _stop = new();
+    private readonly SemaphoreSlim _handshakeSlots = new(8, 8);
     private TcpListener? _listener;
     private Task? _acceptTask, _maintenanceTask;
     private SwitchStateMachine _switch = null!;
@@ -262,7 +263,13 @@ public sealed class ShareConService : IAsyncDisposable
             try { client = await _listener!.AcceptTcpClientAsync(_stop.Token); }
             catch (OperationCanceledException) { break; }
             catch (ObjectDisposedException) { break; }
-            _ = Task.Run(() => HandleIncomingAsync(client));
+            catch (SocketException) when (_stop.IsCancellationRequested) { break; }
+            if (!_handshakeSlots.Wait(0)) { client.Dispose(); continue; }
+            _ = Task.Run(async () =>
+            {
+                try { await HandleIncomingAsync(client); }
+                finally { _handshakeSlots.Release(); }
+            });
         }
     }
 

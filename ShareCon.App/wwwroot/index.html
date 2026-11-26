@@ -320,7 +320,10 @@
         card.style.width = `${Math.max(2, size.width * SCALE)}px`;
         card.style.height = `${Math.max(2, size.height * SCALE)}px`;
         card.tabIndex = peer ? 0 : -1;
-        if (peer) card.setAttribute("aria-label", `拖动 ${name} 调整屏幕位置`);
+        if (peer) {
+          card.dataset.deviceId = peer.deviceId;
+          card.setAttribute("aria-label", `拖动 ${name} 调整屏幕位置`);
+        }
         const kind = document.createElement("div"); kind.className = "screen-kind"; kind.textContent = type === "local" ? "本机屏幕" : "配对设备";
         const title = document.createElement("strong"); title.textContent = name;
         const bottom = document.createElement("div"); bottom.className = "screen-bottom";
@@ -345,7 +348,9 @@
 
       function renderLayout() {
         if (state.dragging) return;
-        const canvas = $("layout-canvas"); canvas.replaceChildren();
+        const canvas = $("layout-canvas");
+        const focusedId = document.activeElement?.dataset?.deviceId;
+        canvas.replaceChildren();
         const homePixels = localSize();
         const home = localLayoutSize();
         canvas.append(makeScreen(state.status?.name || "本机", `${homePixels.width} × ${homePixels.height}`, home, 0, 0, "local", null));
@@ -356,6 +361,10 @@
           canvas.append(makeScreen(peerName(peer), `${pixels.width} × ${pixels.height}`, size, pos.x, pos.y, "peer", peer));
         }
         $("save-layout").disabled = state.dirty.size === 0;
+        if (focusedId) {
+          const replacement = [...canvas.children].find((item) => item.dataset.deviceId === focusedId);
+          replacement?.focus({ preventScroll: true });
+        }
         if (state.firstLayout) {
           state.firstLayout = false;
           const viewport = $("layout-viewport");
