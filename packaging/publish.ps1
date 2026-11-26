@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory = $true)][switch]$ConfirmPublish,
+    [switch]$PushOnly,
     [string]$Repository = 'Xwwan/ShareCon'
 )
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,9 @@ try {
     if ((git branch --show-current) -ne $branch) { throw "Switch to $branch first" }
     if (git status --porcelain) { throw 'Commit or discard local changes before publishing' }
     if ((git remote get-url origin) -ne "git@github.com:$Repository.git") { throw 'Origin does not match the approved repository' }
-    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { throw 'Install and authenticate GitHub CLI (gh) first' }
+    if (-not $PushOnly -and -not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        throw 'Install and authenticate GitHub CLI (gh) to create a Release; use -PushOnly for SSH Git push alone'
+    }
     foreach ($asset in $assets) { if (-not (Test-Path -LiteralPath $asset)) { throw "Missing release asset: $asset" } }
     foreach ($line in (Get-Content -LiteralPath $assets[3] -Encoding UTF8)) {
         $fields = $line -split '  ', 2
@@ -27,10 +30,13 @@ try {
             throw "Checksum mismatch: $file"
         }
     }
-    & gh auth status
-    if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI is not authenticated' }
+    if (-not $PushOnly) {
+        & gh auth status
+        if ($LASTEXITCODE -ne 0) { throw 'GitHub CLI is not authenticated for Release creation' }
+    }
     & git push origin "HEAD:refs/heads/main" "HEAD:refs/heads/$branch"
     if ($LASTEXITCODE -ne 0) { throw 'Git push failed; no release was created' }
+    if ($PushOnly) { Write-Host 'Branches pushed over SSH; GitHub Release was not created.'; return }
     & gh release create $tag @assets --repo $Repository --target $branch --prerelease `
         --title 'ShareCon v0.1.0-beta.1' --notes-file (Join-Path $root 'docs/release-notes-v0.1.0-beta.1.md')
     if ($LASTEXITCODE -ne 0) { throw 'GitHub Release creation failed' }

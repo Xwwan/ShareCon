@@ -53,12 +53,13 @@ release assets and `SHA256SUMS.txt` in ignored `artifacts/`. On Mac, use
 a local DMG with `hdiutil`. Do not describe Windows cross-built DMGs as Mac
 runtime tested.
 
-After reviewing the assets and explicitly approving publication, install and
-authenticate GitHub CLI, then run `powershell -NoProfile -ExecutionPolicy Bypass
--File packaging/publish.ps1 -ConfirmPublish`. The script checks the clean
-release branch and hashes, pushes it to the new repository's `main` and
-release branches, and creates a GitHub prerelease with all four assets. It
-has not been run as part of local preparation.
+After reviewing the assets and explicitly approving publication, run
+`powershell -NoProfile -ExecutionPolicy Bypass -File packaging/publish.ps1
+-ConfirmPublish`. The script checks the clean release branch and hashes,
+pushes it to the new repository's `main` and release branches over SSH, and
+creates a GitHub prerelease with all four assets. Git push uses the SSH key;
+GitHub CLI (`gh`) needs its own API authentication for Release creation. To
+push branches over SSH without creating a Release, add `-PushOnly`.
 
 See [release notes](docs/release-notes-v0.1.0-beta.1.md),
 [test results](docs/验证与选型.md), [architecture](docs/架构与协议.md),
