@@ -84,6 +84,8 @@
     .peer-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px; border: 1px solid #e2eaf2; border-radius: 10px; }
     .peer-item .peer-name { font-size: 13px; font-weight: 750; color: #233d59; margin-bottom: 4px; word-break: break-word; }
     .peer-item .peer-meta { font-size: 11px; color: #728399; word-break: break-word; }
+    .peer-item .peer-capabilities { font-size: 11px; color: #4d637b; line-height: 1.5; margin-top: 5px; }
+    .peer-item .peer-capability-note { font-size: 11px; color: #955e12; line-height: 1.5; margin-top: 4px; }
     .peer-item .peer-actions { display: grid; justify-items: end; gap: 6px; flex: none; }
     .peer-item button { font-size: 12px; padding: 7px 10px; }
     .empty-state { padding: 18px; border: 1px dashed #cfdbe8; border-radius: 10px; color: #7b8ca0; text-align: center; font-size: 12px; line-height: 1.6; }
@@ -240,6 +242,13 @@
         };
       }
       function localLayoutSize() { return layoutSize(state.status?.local || {}); }
+      function directionLabel(pointer, keyboard) {
+        if (pointer === true && keyboard === true) return "鼠标和键盘可用";
+        if (pointer === false && keyboard === false) return "鼠标和键盘不可用";
+        if (pointer === false) return "鼠标不可用";
+        if (keyboard === false) return "键盘不可用";
+        return "能力待确认";
+      }
 
       function renderStatus() {
         const status = state.status;
@@ -301,8 +310,27 @@
           const meta = document.createElement("div"); meta.className = "peer-meta";
           const size = screenSize(peer); meta.textContent = `${platformName(peer.platform)} · ${size.width} × ${size.height} · ${peer.host || "地址未知"}${peer.port ? `:${peer.port}` : ""}`;
           details.append(name, meta);
+          const canControl = peer.canControlPointer === true && peer.canControlKeyboard === true;
+          const controlLimited = peer.connected &&
+            (peer.canControlPointer === false || peer.canControlKeyboard === false);
+          if (peer.connected) {
+            const abilities = document.createElement("div"); abilities.className = "peer-capabilities";
+            abilities.textContent = `本机控制对端：${directionLabel(peer.canControlPointer, peer.canControlKeyboard)}；对端控制本机：${directionLabel(peer.canReceivePointer, peer.canReceiveKeyboard)}`;
+            details.append(abilities);
+            if (controlLimited || peer.canReceivePointer === false || peer.canReceiveKeyboard === false) {
+              const note = document.createElement("div"); note.className = "peer-capability-note";
+              note.textContent = controlLimited
+                ? "无法越界控制时，请检查本机输入捕获和对端输入注入权限；授权后等待重新连接。"
+                : "对端控制本机受限，请检查本机输入注入和对端输入捕获权限。";
+              details.append(note);
+            }
+          }
           const actions = document.createElement("div"); actions.className = "peer-actions";
-          const status = document.createElement("span"); status.className = `badge ${peer.connected ? "good" : ""}`; status.textContent = peer.connected ? "已连接" : "未连接";
+          const status = document.createElement("span");
+          status.className = `badge ${controlLimited ? "warn" : canControl ? "good" : ""}`.trim();
+          status.textContent = !peer.connected ? "未连接" :
+            controlLimited ? "已连接 · 控制受限" :
+            canControl ? "已连接 · 可控制" : "已连接";
           const button = document.createElement("button"); button.type = "button";
           button.className = peer.connected ? "secondary" : "primary";
           button.textContent = peer.connected ? "暂时断开" : "连接";

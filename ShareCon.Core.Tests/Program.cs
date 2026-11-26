@@ -82,6 +82,22 @@ await Run("forced return restores last home edge", () =>
     Near(333, returned.PixelY, 0.1);
     return Task.CompletedTask;
 });
+await Run("exact left and top edges switch", () =>
+{
+    var topology = new ScreenTopology(new[]
+    {
+        new ScreenNode("home", "home", 0, 0, 100, 100, 100, 100),
+        new ScreenNode("left", "left", -100, 0, 100, 100, 100, 100),
+        new ScreenNode("top", "top", 0, -100, 100, 100, 100, 100)
+    });
+    var left = new SwitchStateMachine(topology, "home", 1, 50).Move(-1, 0);
+    Check(left.Switched && left.DeviceId == "left");
+    Near(99, left.PixelX, 0.1);
+    var top = new SwitchStateMachine(topology, "home", 50, 1).Move(0, -1);
+    Check(top.Switched && top.DeviceId == "top");
+    Near(99, top.PixelY, 0.1);
+    return Task.CompletedTask;
+});
 await Run("gap does not switch", () =>
 {
     var t = new ScreenTopology(new[]

@@ -40,6 +40,7 @@ public sealed class PeerSession : IDisposable
     private Task? _sendTask;
 
     public PeerSession(TcpClient client, ChannelHandshake handshake,
+        DeviceCapabilities localCapabilities,
         Action<PeerSession, InputEvent> onInput,
         Action<PeerSession, LayoutUpdate> onLayout, Action<PeerSession> onClosed)
     {
@@ -47,6 +48,7 @@ public sealed class PeerSession : IDisposable
         _channel = handshake.Channel;
         Remote = handshake.Remote;
         Capabilities = handshake.Capabilities;
+        LocalCapabilities = localCapabilities;
         _onInput = onInput;
         _onLayout = onLayout;
         _onClosed = onClosed;
@@ -55,6 +57,7 @@ public sealed class PeerSession : IDisposable
 
     public DeviceHello Remote { get; }
     public NegotiatedCapabilities Capabilities { get; }
+    public DeviceCapabilities LocalCapabilities { get; }
     public bool IsClosed => Volatile.Read(ref _closed) != 0;
 
     public void Start()

@@ -19,9 +19,9 @@ static int FreePort()
     return port;
 }
 
-static async Task Until(Func<bool> condition, string description)
+static async Task Until(Func<bool> condition, string description, int timeoutSeconds = 5)
 {
-    var until = DateTime.UtcNow.AddSeconds(5);
+    var until = DateTime.UtcNow.AddSeconds(timeoutSeconds);
     while (!condition())
     {
         if (DateTime.UtcNow > until) throw new Exception("Timeout: " + description);
@@ -58,11 +58,11 @@ try
     // Either physical keyboard and mouse can control the other device when its
     // mirrored screen is adjacent. This is independent of pairing direction.
     long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-    platformB.Emit(new(InputKind.Move, 5, 400, 0, 0, 0, now));
-    platformB.Emit(new(InputKind.Move, -5, 400, -10, 0, 0, now));
+    platformB.Emit(new(InputKind.Move, 0, 400, 0, 0, 0, now));
+    platformB.Emit(new(InputKind.Move, 0, 400, -10, 0, 0, now));
     await Until(() => platformB.RemoteActive && platformA.Received.Any(x =>
         x.Kind == InputKind.Move && x.X >= 990 && x.Y == 400), "reverse physical controller");
-    platformB.Emit(new(InputKind.Move, -5, 400, 20, 0, 0, now));
+    platformB.Emit(new(InputKind.Move, 0, 400, 20, 0, 0, now));
     await Until(() => !platformB.RemoteActive, "reverse controller returns home");
 
     platformA.Emit(new(InputKind.Move, 995, 400, 0, 0, 0, now));
@@ -139,6 +139,8 @@ try
     Console.WriteLine("PASS: two-way control, edge return, pairing, click, drag, wheel, shortcut, release, reconnect, emergency return, two-way/offline/concurrent layout sync");
     await TestSixDevices(root);
     await TestLegacyLayoutMigration(root);
+    await TestMacClippedEdges(root);
+    await TestCapabilityRenegotiation(root);
 }
 finally
 {
@@ -168,6 +170,16 @@ static (double X, double Y) ReadPeerLayout(ShareConService service, string id)
         if (peer.GetProperty("deviceId").GetString() == id)
             return (peer.GetProperty("x").GetDouble(), peer.GetProperty("y").GetDouble());
     throw new Exception("Missing peer layout: " + id);
+}
+
+static bool CanControlPointer(ShareConService service, string id)
+{
+    var status = JsonSerializer.SerializeToElement(service.Status());
+    foreach (var peer in status.GetProperty("peers").EnumerateArray())
+        if (peer.GetProperty("deviceId").GetString() == id)
+            return peer.GetProperty("connected").GetBoolean() &&
+                peer.GetProperty("canControlPointer").GetBoolean();
+    return false;
 }
 
 static string ActiveId(ShareConService service) =>
@@ -296,22 +308,132 @@ static async Task TestLegacyLayoutMigration(string root)
     Console.WriteLine("PASS: higher-ID pairing initiator and legacy layout migration");
 }
 
-sealed class FakePlatform(string id) : IInputPlatform
+static async Task TestMacClippedEdges(string root)
+{
+    const string macId = "00000000000000000000000000000021";
+    const string winId = "00000000000000000000000000000022";
+    int macPort = FreePort(), winPort;
+    do winPort = FreePort(); while (winPort == macPort);
+    var macStore = new SettingsStore(Path.Combine(root, "clipped-mac"));
+    var winStore = new SettingsStore(Path.Combine(root, "clipped-win"));
+    macStore.Save(new AppSettings { DeviceId = macId, Name = "Retina Mac", ListenPort = macPort });
+    winStore.Save(new AppSettings { DeviceId = winId, Name = "Windows", ListenPort = winPort });
+    var macPlatform = new FakePlatform("macos",
+        new DisplayInfo("retina", 0, 0, 2000, 1200, 2, 2000, 1200));
+    var winPlatform = new FakePlatform("windows");
+    await using var mac = new ShareConService(macPlatform, macStore, false);
+    await using var win = new ShareConService(winPlatform, winStore, false);
+    mac.Start(); win.Start();
+    string code = JsonSerializer.SerializeToElement(win.GeneratePairCode()).GetProperty("code").GetString()!;
+    await mac.PairAsync($"127.0.0.1:{winPort}", code);
+    await Until(() => CanControlPointer(mac, winId) &&
+        ReadPeerLayout(win, macId) == (-1000, 0), "Retina Mac pairing and layout");
+    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    // On Retina, the last reachable Quartz location can map to physical x=1998.
+    // It remains pinned there while CGEvent's physical movement delta is positive.
+    macPlatform.Emit(new(InputKind.Move, 1998, 600, 0, 0, 0, now));
+    macPlatform.Emit(new(InputKind.Move, 1998, 600, 2, 0, 0, now));
+    await Until(() => macPlatform.RemoteActive && winPlatform.Received.Any(e => e.Kind == InputKind.Move),
+        "Mac right edge while absolute cursor is pinned");
+    macPlatform.Emit(new(InputKind.Move, 1998, 600, -20, 0, 0, now));
+    await Until(() => !macPlatform.RemoteActive, "Mac right edge return");
+
+    mac.UpdateLayout(winId, -1000, 0);
+    await Until(() => ReadPeerLayout(win, macId) == (1000, 0), "left layout sync");
+    macPlatform.Emit(new(InputKind.Move, 0, 600, 0, 0, 0, now));
+    macPlatform.Emit(new(InputKind.Move, 0, 600, -2, 0, 0, now));
+    await Until(() => macPlatform.RemoteActive && winPlatform.Received.Any(e =>
+        e.Kind == InputKind.Move && e.X >= 999), "Mac left edge while absolute cursor is pinned");
+    macPlatform.Emit(new(InputKind.Move, 0, 600, 20, 0, 0, now));
+    await Until(() => !macPlatform.RemoteActive, "Mac left edge return");
+
+    mac.UpdateLayout(winId, 0, -800);
+    await Until(() => ReadPeerLayout(win, macId) == (0, 800), "top layout sync");
+    macPlatform.Emit(new(InputKind.Move, 1000, 0, 0, 0, 0, now));
+    macPlatform.Emit(new(InputKind.Move, 1000, 0, 0, -2, 0, now));
+    await Until(() => macPlatform.RemoteActive && winPlatform.Received.Any(e =>
+        e.Kind == InputKind.Move && e.Y >= 799), "Mac top edge while absolute cursor is pinned");
+    macPlatform.Emit(new(InputKind.Move, 1000, 0, 0, 20, 0, now));
+    await Until(() => !macPlatform.RemoteActive, "Mac top edge return");
+
+    mac.UpdateLayout(winId, 0, 600);
+    await Until(() => ReadPeerLayout(win, macId) == (0, -600), "bottom layout sync");
+    macPlatform.Emit(new(InputKind.Move, 1000, 1198, 0, 0, 0, now));
+    macPlatform.Emit(new(InputKind.Move, 1000, 1198, 0, 2, 0, now));
+    await Until(() => macPlatform.RemoteActive && winPlatform.Received.Any(e =>
+        e.Kind == InputKind.Move && e.Y == 0), "Mac bottom edge while absolute cursor is pinned");
+    Console.WriteLine("PASS: Retina Mac clipped right, left, top, and bottom edges switch to Windows");
+}
+
+static async Task TestCapabilityRenegotiation(string root)
+{
+    const string macId = "00000000000000000000000000000031";
+    const string winId = "00000000000000000000000000000032";
+    int macPort = FreePort(), winPort;
+    do winPort = FreePort(); while (winPort == macPort);
+    var macStore = new SettingsStore(Path.Combine(root, "permission-mac"));
+    var winStore = new SettingsStore(Path.Combine(root, "permission-win"));
+    macStore.Save(new AppSettings { DeviceId = macId, Name = "Mac", ListenPort = macPort });
+    winStore.Save(new AppSettings { DeviceId = winId, Name = "Windows", ListenPort = winPort });
+    var macPlatform = new FakePlatform("macos", captureAllowed: false);
+    var winPlatform = new FakePlatform("windows");
+    await using var mac = new ShareConService(macPlatform, macStore, false);
+    await using var win = new ShareConService(winPlatform, winStore, false);
+    mac.Start(); win.Start();
+    string code = JsonSerializer.SerializeToElement(win.GeneratePairCode()).GetProperty("code").GetString()!;
+    await mac.PairAsync($"127.0.0.1:{winPort}", code);
+    await Until(() => IsConnected(mac, winId) && IsConnected(win, macId), "pair before Mac capture permission");
+    Check(!CanControlPointer(mac, winId), "Mac cannot control with negotiated capture=false");
+
+    macPlatform.SetCapturePermission(true);
+    mac.RequestPermissions();
+    await Until(() => CanControlPointer(mac, winId) && IsConnected(win, macId),
+        "Mac capture grant causes authenticated renegotiation", 8);
+
+    winPlatform.SetInjectPermission(false);
+    win.RequestPermissions();
+    await Until(() => IsConnected(mac, winId) && !CanControlPointer(mac, winId),
+        "Windows receive loss causes renegotiation", 8);
+    winPlatform.SetInjectPermission(true);
+    win.RequestPermissions();
+    await Until(() => CanControlPointer(mac, winId) && IsConnected(win, macId),
+        "Windows receive grant restores Mac control", 8);
+
+    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    macPlatform.Emit(new(InputKind.Move, 999, 400, 0, 0, 0, now));
+    macPlatform.Emit(new(InputKind.Move, 999, 400, 1, 0, 0, now));
+    await Until(() => macPlatform.RemoteActive && winPlatform.Received.Any(e => e.Kind == InputKind.Move),
+        "Mac physical mouse crosses after permission renegotiation");
+    Console.WriteLine("PASS: Mac capture and Windows receive permission changes renegotiate live sessions");
+}
+
+sealed class FakePlatform(string id, DisplayInfo? display = null,
+    bool captureAllowed = true, bool injectAllowed = true) : IInputPlatform
 {
     private Action<InputEvent>? _onInput;
     private int _remote;
     private int _releases;
+    private int _captureAllowed = captureAllowed ? 1 : 0;
+    private int _injectAllowed = injectAllowed ? 1 : 0;
+    private readonly DisplayInfo _display = display ?? new("fake", 0, 0, 1000, 800, 1, 1000, 800);
     public string PlatformId => id;
-    public bool HasCapturePermission => true;
-    public bool HasInjectPermission => true;
+    public bool HasCapturePermission => Volatile.Read(ref _captureAllowed) != 0;
+    public bool HasInjectPermission => Volatile.Read(ref _injectAllowed) != 0;
+    public void SetCapturePermission(bool value) => Volatile.Write(ref _captureAllowed, value ? 1 : 0);
+    public void SetInjectPermission(bool value) => Volatile.Write(ref _injectAllowed, value ? 1 : 0);
     public bool RemoteActive => Volatile.Read(ref _remote) != 0;
     public int ReleaseCount => Volatile.Read(ref _releases);
     public ConcurrentQueue<InputEvent> Received { get; } = new();
     public event Action? EmergencyRequested;
     public void TriggerEmergency() => EmergencyRequested?.Invoke();
-    public IReadOnlyList<DisplayInfo> GetDisplays() => [new("fake", 0, 0, 1000, 800, 1, 1000, 800)];
+    public IReadOnlyList<DisplayInfo> GetDisplays() => [_display];
     public void RequestPermissions() { }
-    public void StartCapture(Action<InputEvent> onInput) => _onInput = onInput;
+    public void StartCapture(Action<InputEvent> onInput)
+    {
+        if (!HasCapturePermission) throw new UnauthorizedAccessException("Fake capture unavailable");
+        _onInput = onInput;
+    }
     public void StopCapture() => _onInput = null;
     public void Emit(InputEvent input) => _onInput?.Invoke(input);
     public void Inject(InputEvent input) => Received.Enqueue(input);

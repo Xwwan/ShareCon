@@ -135,9 +135,9 @@ public sealed class SwitchStateMachine
             double t = (boundary - start) / (end - start);
             if (t >= 0 && t < fraction) { fraction = t; edge = candidate; }
         }
-        if (targetX < current.X) Consider(ScreenEdge.Left, current.X, oldX, targetX);
+        if (targetX <= current.X) Consider(ScreenEdge.Left, current.X, oldX, targetX);
         if (targetX >= current.Right) Consider(ScreenEdge.Right, current.Right, oldX, targetX);
-        if (targetY < current.Y) Consider(ScreenEdge.Top, current.Y, oldY, targetY);
+        if (targetY <= current.Y) Consider(ScreenEdge.Top, current.Y, oldY, targetY);
         if (targetY >= current.Bottom) Consider(ScreenEdge.Bottom, current.Bottom, oldY, targetY);
 
         bool switched = false;

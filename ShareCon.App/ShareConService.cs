@@ -28,6 +28,8 @@ public sealed class ShareConService : IAsyncDisposable
     private double _localMinX, _localMinY;
     private int _localWidth, _localHeight;
     private double _localScale;
+    private double _leftEdgeStep = 1, _rightEdgeStep = 1;
+    private double _topEdgeStep = 1, _bottomEdgeStep = 1;
     private double? _lastLocalX, _lastLocalY;
     private string? _pairCode;
     private DateTimeOffset _pairCodeExpires;
@@ -86,6 +88,15 @@ public sealed class ShareConService : IAsyncDisposable
     {
         _platform.RequestPermissions();
         TryStartCapture();
+        lock (_gate) RefreshNegotiatedSessionsLocked();
+    }
+
+    private void RefreshNegotiatedSessionsLocked()
+    {
+        var capabilities = LocalHello().Capabilities;
+        foreach (var session in _sessions.Values.ToArray())
+            if (session.LocalCapabilities != capabilities)
+                session.Close(); // Reconnect performs a fresh capability handshake.
     }
 
     private void RefreshDisplaysLocked()
@@ -96,14 +107,21 @@ public sealed class ShareConService : IAsyncDisposable
             _localMinX = _localMinY = 0;
             _localWidth = _localHeight = 1;
             _localScale = 1;
+            _leftEdgeStep = _rightEdgeStep = _topEdgeStep = _bottomEdgeStep = 1;
         }
         else
         {
             _localMinX = displays.Min(d => d.X);
             _localMinY = displays.Min(d => d.Y);
-            _localWidth = Math.Max(1, (int)Math.Ceiling(displays.Max(d => d.X + d.Width) - _localMinX));
-            _localHeight = Math.Max(1, (int)Math.Ceiling(displays.Max(d => d.Y + d.Height) - _localMinY));
+            double right = displays.Max(d => d.X + d.Width);
+            double bottom = displays.Max(d => d.Y + d.Height);
+            _localWidth = Math.Max(1, (int)Math.Ceiling(right - _localMinX));
+            _localHeight = Math.Max(1, (int)Math.Ceiling(bottom - _localMinY));
             _localScale = Math.Max(0.1, displays[0].Scale);
+            _leftEdgeStep = Math.Max(1, displays.Where(d => d.X == _localMinX).Max(d => d.Scale));
+            _rightEdgeStep = Math.Max(1, displays.Where(d => d.X + d.Width == right).Max(d => d.Scale));
+            _topEdgeStep = Math.Max(1, displays.Where(d => d.Y == _localMinY).Max(d => d.Scale));
+            _bottomEdgeStep = Math.Max(1, displays.Where(d => d.Y + d.Height == bottom).Max(d => d.Scale));
         }
         RebuildTopologyLocked();
     }
@@ -130,7 +148,8 @@ public sealed class ShareConService : IAsyncDisposable
 
     private DeviceHello LocalHello() => new(_settings.DeviceId, _settings.Name,
         _localWidth, _localHeight, _localScale,
-        new DeviceCapabilities(_platform.HasCapturePermission, _platform.HasInjectPermission,
+        new DeviceCapabilities(_captureStarted && _platform.HasCapturePermission,
+            _platform.HasInjectPermission,
             Pointer: true, Keyboard: true, Text: false, Touch: false),
         _platform.PlatformId, _settings.ListenPort);
 
@@ -154,13 +173,22 @@ public sealed class ShareConService : IAsyncDisposable
                 activeDeviceId = active,
                 local = new { width = _localWidth, height = _localHeight, scale = _localScale,
                     layoutWidth = _localWidth / _localScale, layoutHeight = _localHeight / _localScale },
-                peers = _settings.Peers.Select(p => new
+                peers = _settings.Peers.Select(p =>
                 {
-                    deviceId = p.DeviceId, name = p.Name, host = p.Host, port = p.Port,
-                    platform = p.PlatformId, connected = _sessions.TryGetValue(p.DeviceId, out var s) && !s.IsClosed,
-                    width = p.Width, height = p.Height, scale = p.Scale,
-                    layoutWidth = p.Width / Math.Max(0.1, p.Scale),
-                    layoutHeight = p.Height / Math.Max(0.1, p.Scale), x = p.X, y = p.Y
+                    _sessions.TryGetValue(p.DeviceId, out var session);
+                    bool connected = session is not null && !session.IsClosed;
+                    return new
+                    {
+                        deviceId = p.DeviceId, name = p.Name, host = p.Host, port = p.Port,
+                        platform = p.PlatformId, connected,
+                        canControlPointer = connected && session!.Capabilities.LocalToRemote.Pointer,
+                        canControlKeyboard = connected && session!.Capabilities.LocalToRemote.Keyboard,
+                        canReceivePointer = connected && session!.Capabilities.RemoteToLocal.Pointer,
+                        canReceiveKeyboard = connected && session!.Capabilities.RemoteToLocal.Keyboard,
+                        width = p.Width, height = p.Height, scale = p.Scale,
+                        layoutWidth = p.Width / Math.Max(0.1, p.Scale),
+                        layoutHeight = p.Height / Math.Max(0.1, p.Scale), x = p.X, y = p.Y
+                    };
                 }).ToArray()
             };
         }
@@ -214,14 +242,15 @@ public sealed class ShareConService : IAsyncDisposable
             await client.ConnectAsync(hostname, port, timeout.Token);
             var stream = client.GetStream();
             await WritePreludeAsync(stream, 1, _settings.DeviceId, timeout.Token);
-            var handshake = await SecureChannel.PairAsClientAsync(stream, LocalHello(), code, timeout.Token);
+            var localHello = LocalHello();
+            var handshake = await SecureChannel.PairAsClientAsync(stream, localHello, code, timeout.Token);
             if (handshake.Remote.DeviceId == _settings.DeviceId)
                 throw new AuthenticationException("不能与本机配对");
             lock (_gate)
             {
                 SavePeerLocked(handshake.Remote, hostname, handshake.Remote.ListenPort,
                     handshake.SharedSecret, pairInitiator: true);
-                RegisterSessionLocked(client, handshake);
+                RegisterSessionLocked(client, handshake, localHello.Capabilities);
             }
         }
         catch { client.Dispose(); throw; }
@@ -255,13 +284,14 @@ public sealed class ShareConService : IAsyncDisposable
                     await client.ConnectAsync(target.Host, target.Port, timeout.Token);
                     var stream = client.GetStream();
                     await WritePreludeAsync(stream, 2, _settings.DeviceId, timeout.Token);
-                    var handshake = await SecureChannel.ConnectAsClientAsync(stream, LocalHello(),
+                    var localHello = LocalHello();
+                    var handshake = await SecureChannel.ConnectAsClientAsync(stream, localHello,
                         Convert.FromBase64String(peer.Secret), peer.DeviceId, timeout.Token);
                     lock (_gate)
                     {
                         peer.Host = target.Host;
                         UpdatePeerLocked(peer, handshake.Remote);
-                        RegisterSessionLocked(client, handshake);
+                        RegisterSessionLocked(client, handshake, localHello.Capabilities);
                     }
                     return;
                 }
@@ -330,13 +360,14 @@ public sealed class ShareConService : IAsyncDisposable
             var stream = client.GetStream();
             var (mode, preludeId) = await ReadPreludeAsync(stream, timeout.Token);
             ChannelHandshake handshake;
+            DeviceHello localHello = LocalHello();
             if (mode == 1)
             {
                 string code;
                 lock (_gate)
                     code = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCode ?? "" : "";
                 if (code.Length == 0) throw new AuthenticationException("配对窗口未开启");
-                handshake = await SecureChannel.PairAsServerAsync(stream, LocalHello(), code, timeout.Token);
+                handshake = await SecureChannel.PairAsServerAsync(stream, localHello, code, timeout.Token);
             }
             else
             {
@@ -347,7 +378,7 @@ public sealed class ShareConService : IAsyncDisposable
                         ?? throw new AuthenticationException("未配对设备");
                     secret = Convert.FromBase64String(peer.Secret);
                 }
-                handshake = await SecureChannel.ConnectAsServerAsync(stream, LocalHello(), secret, timeout.Token);
+                handshake = await SecureChannel.ConnectAsServerAsync(stream, localHello, secret, timeout.Token);
             }
             if (handshake.Remote.DeviceId != preludeId || preludeId == _settings.DeviceId)
                 throw new AuthenticationException("握手设备 ID 不匹配");
@@ -367,7 +398,8 @@ public sealed class ShareConService : IAsyncDisposable
                     peer.Host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
                     UpdatePeerLocked(peer, handshake.Remote);
                 }
-                RegisterSessionLocked(client, handshake, bootstrapLegacy: mode != 1);
+                RegisterSessionLocked(client, handshake, localHello.Capabilities,
+                    bootstrapLegacy: mode != 1);
             }
         }
         catch (Exception ex)
@@ -413,6 +445,7 @@ public sealed class ShareConService : IAsyncDisposable
     }
 
     private void RegisterSessionLocked(TcpClient client, ChannelHandshake handshake,
+        DeviceCapabilities localCapabilities,
         bool bootstrapLegacy = true)
     {
         if (_sessions.TryGetValue(handshake.Remote.DeviceId, out var prior)) prior.Close();
@@ -426,12 +459,14 @@ public sealed class ShareConService : IAsyncDisposable
             peer.LayoutWriterId = _settings.DeviceId;
             _store.Save(_settings);
         }
-        var session = new PeerSession(client, handshake, OnRemoteInput, OnRemoteLayout, OnSessionClosed);
+        var session = new PeerSession(client, handshake, localCapabilities,
+            OnRemoteInput, OnRemoteLayout, OnSessionClosed);
         _sessions[handshake.Remote.DeviceId] = session;
         session.Start();
         if (peer.LayoutRevision > 0)
             session.QueueLayout(new LayoutUpdate(LayoutUpdate.CurrentVersion,
                 peer.X, peer.Y, peer.LayoutRevision, peer.LayoutWriterId));
+        RefreshNegotiatedSessionsLocked();
     }
 
     private void HandlePhysicalInput(InputEvent input)
@@ -464,9 +499,14 @@ public sealed class ShareConService : IAsyncDisposable
                 _switch.SetLocalPosition(input.X - _localMinX, input.Y - _localMinY);
                 return;
             }
-            _switch.SetLocalPosition(_lastLocalX.Value - _localMinX, _lastLocalY.Value - _localMinY);
-            dx = input.X - _lastLocalX.Value;
-            dy = input.Y - _lastLocalY.Value;
+            double oldX = _lastLocalX.Value, oldY = _lastLocalY.Value;
+            _switch.SetLocalPosition(oldX - _localMinX, oldY - _localMinY);
+            dx = PreserveClippedEdgeMotion(input.X - oldX, input.DeltaX,
+                input.X, oldX, _localMinX, _localMinX + _localWidth,
+                _leftEdgeStep, _rightEdgeStep);
+            dy = PreserveClippedEdgeMotion(input.Y - oldY, input.DeltaY,
+                input.Y, oldY, _localMinY, _localMinY + _localHeight,
+                _topEdgeStep, _bottomEdgeStep);
             _lastLocalX = input.X;
             _lastLocalY = input.Y;
         }
@@ -487,6 +527,20 @@ public sealed class ShareConService : IAsyncDisposable
         }
         if (step.IsRemote)
             SendToActiveLocked(input with { X = step.PixelX, Y = step.PixelY });
+    }
+
+    private static double PreserveClippedEdgeMotion(double observed, double reported,
+        double position, double previous, double min, double max,
+        double lowStep, double highStep)
+    {
+        // Quartz can keep the cursor location pinned at the outermost display
+        // pixel while still reporting outward mouse movement. A display's last
+        // reachable location may be one scaled point before its physical end.
+        if (position <= min + lowStep - 1 && (observed < 0 || reported < 0))
+            return Math.Min(Math.Min(observed, reported), min - previous);
+        if (position >= max - highStep && (observed > 0 || reported > 0))
+            return Math.Max(Math.Max(observed, reported), max - previous);
+        return observed;
     }
 
     private void SendToActiveLocked(InputEvent input)
@@ -674,8 +728,11 @@ public sealed class ShareConService : IAsyncDisposable
                 TryStartCapture();
                 PeerConfig[] reconnect;
                 lock (_gate)
+                {
+                    RefreshNegotiatedSessionsLocked();
                     reconnect = _settings.Peers.Where(p => string.CompareOrdinal(_settings.DeviceId, p.DeviceId) < 0 &&
                         !_sessions.ContainsKey(p.DeviceId) && !_connecting.Contains(p.DeviceId)).ToArray();
+                }
                 await Task.WhenAll(reconnect.Select(async peer =>
                 {
                     try { await ConnectAsync(peer.DeviceId); }

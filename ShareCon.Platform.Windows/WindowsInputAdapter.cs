@@ -50,8 +50,11 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         get
         {
             if (!HasCapturePermission) return false;
-            // A no-op SendInput probes access to this desktop without moving the pointer.
-            return SendInput(1, [new Input { Type = MouseInput }], Marshal.SizeOf<Input>()) == 1;
+            // Use a valid zero-distance move. An all-zero mouse INPUT has no
+            // documented action and can make a usable receiver look unavailable.
+            var probe = new Input { Type = MouseInput,
+                Data = new InputUnion { Mouse = new MouseInputData { Flags = Move } } };
+            return SendInput(1, [probe], Marshal.SizeOf<Input>()) == 1;
         }
     }
     public event Action? EmergencyRequested;
