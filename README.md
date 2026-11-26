@@ -28,6 +28,22 @@ dotnet publish ShareCon.App/ShareCon.App.csproj -c Release -r osx-arm64 --self-c
 
 Intel Mac 把 RID 改成 `osx-x64`。`bash packaging/macos/build.sh` 可制作一个固定路径的本地 `.app` 包，并用本机临时签名。首次启动后，在“系统设置 → 隐私与安全性 → 输入监控”和“辅助功能”中允许实际运行的 ShareCon 程序；授权后可能需要重启。管理页有权限检查与引导。换路径、重新签名或重新打包可能需要重新授权。对外分发需要开发者签名和公证；本仓库不包含签名密钥。
 
+也可以在 Windows 上构建两种 Mac 架构的完整包，无需在目标 Mac 安装 .NET：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-macos.ps1
+```
+
+产物位于 `artifacts/ShareCon-macOS-Intel-x64.zip` 和 `artifacts/ShareCon-macOS-AppleSilicon-arm64.zip`。在对应架构的 Mac 上解压后，在终端进入解压目录运行：
+
+```bash
+chmod +x ShareCon.app/Contents/MacOS/ShareCon.App
+codesign --force --deep --sign - ShareCon.app
+./ShareCon.app/Contents/MacOS/ShareCon.App
+```
+
+这里生成的是未经 Mac 实机运行验证的本地包。Mac 上的签名、权限授权与实际输入验收仍须在 Mac 本机完成；对外分发还需开发者签名和公证。
+
 ## 配对和使用
 
 1. 两端连入可互访的局域网，分别启动 ShareCon。管理页显示本机 IP；默认服务端口为 TCP 43822。
