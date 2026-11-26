@@ -1,6 +1,7 @@
 param(
     [ValidateSet('both', 'osx-x64', 'osx-arm64')]
-    [string]$Rid = 'both'
+    [string]$Rid = 'both',
+    [string]$RestoreSource = 'https://api.nuget.org/v3/index.json'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,7 +38,7 @@ $env:GOPROXY = 'direct'
 # go.sum pins the module checksum. This network does not reach sum.golang.org.
 $env:GOSUMDB = 'off'
 
-& (Join-Path $PSScriptRoot 'build-macos.ps1') -Rid $Rid
+& (Join-Path $PSScriptRoot 'build-macos.ps1') -Rid $Rid -RestoreSource $RestoreSource
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $helper = Join-Path $tempRoot 'dmgpack.exe'

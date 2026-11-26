@@ -1,6 +1,7 @@
 param(
     [ValidateSet('both', 'osx-x64', 'osx-arm64')]
-    [string]$Rid = 'both'
+    [string]$Rid = 'both',
+    [string]$RestoreSource = 'https://api.nuget.org/v3/index.json'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -26,7 +27,7 @@ foreach ($targetRid in $rids) {
         }
     }
 
-    dotnet publish $project -c Release -r $targetRid --self-contained true -o $publishDir --source 'https://api.nuget.org/v3/index.json'
+    dotnet publish $project -c Release -r $targetRid --self-contained true -p:Version=0.1.0-beta.1 -o $publishDir --source $RestoreSource
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $bundle = Join-Path $stageDir 'ShareCon.app'
