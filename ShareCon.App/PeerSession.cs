@@ -20,14 +20,31 @@ public sealed record LayoutUpdate(int Version, double X, double Y, long Revision
     }
 }
 
+/// <summary>Authenticated, ordered control of one receiver's input lease.</summary>
+public sealed record OwnershipUpdate(int Version, string Action)
+{
+    public const int CurrentVersion = 1;
+    public const string Release = "release";
+    public const string Busy = "busy";
+    public const string Available = "available";
+
+    public void Validate()
+    {
+        if (Version != CurrentVersion || Action is not (Release or Busy or Available))
+            throw new InvalidDataException("Invalid ownership update");
+    }
+}
+
 /// <summary>One authenticated connection. A dedicated worker sends input; the hook never performs I/O.</summary>
 public sealed class PeerSession : IDisposable
 {
-    private readonly record struct Outbound(InputEvent? Input, LayoutUpdate? Layout);
+    private readonly record struct Outbound(InputEvent? Input, LayoutUpdate? Layout,
+        OwnershipUpdate? Ownership);
     private readonly TcpClient _client;
     private readonly SecureChannel _channel;
     private readonly Action<PeerSession, InputEvent> _onInput;
     private readonly Action<PeerSession, LayoutUpdate> _onLayout;
+    private readonly Action<PeerSession, OwnershipUpdate> _onOwnership;
     private readonly Action<PeerSession> _onClosed;
     private readonly object _queueLock = new();
     private readonly Queue<Outbound> _reliable = new();
@@ -42,7 +59,9 @@ public sealed class PeerSession : IDisposable
     public PeerSession(TcpClient client, ChannelHandshake handshake,
         DeviceCapabilities localCapabilities,
         Action<PeerSession, InputEvent> onInput,
-        Action<PeerSession, LayoutUpdate> onLayout, Action<PeerSession> onClosed)
+        Action<PeerSession, LayoutUpdate> onLayout,
+        Action<PeerSession, OwnershipUpdate> onOwnership,
+        Action<PeerSession> onClosed)
     {
         _client = client;
         _channel = handshake.Channel;
@@ -51,6 +70,7 @@ public sealed class PeerSession : IDisposable
         LocalCapabilities = localCapabilities;
         _onInput = onInput;
         _onLayout = onLayout;
+        _onOwnership = onOwnership;
         _onClosed = onClosed;
         _client.NoDelay = true;
     }
@@ -76,8 +96,8 @@ public sealed class PeerSession : IDisposable
             if (input.Kind == InputKind.Move) _latestMove = input;
             else
             {
-                if (_latestMove is { } move) { _reliable.Enqueue(new(move, null)); _latestMove = null; }
-                _reliable.Enqueue(new(input, null));
+                if (_latestMove is { } move) { _reliable.Enqueue(new(move, null, null)); _latestMove = null; }
+                _reliable.Enqueue(new(input, null, null));
             }
             // Never drop a key-up or mouse-up. Close instead; the receiver releases all presses.
             if (_reliable.Count > 4096) { Close(); return false; }
@@ -96,8 +116,25 @@ public sealed class PeerSession : IDisposable
             if (IsClosed) return false;
             // Preserve input order across layout changes; movement queued before
             // this update uses the previous topology.
-            if (_latestMove is { } move) { _reliable.Enqueue(new(move, null)); _latestMove = null; }
-            _reliable.Enqueue(new(null, update));
+            if (_latestMove is { } move) { _reliable.Enqueue(new(move, null, null)); _latestMove = null; }
+            _reliable.Enqueue(new(null, update, null));
+            if (_reliable.Count > 4096) { Close(); return false; }
+            if (_signal.CurrentCount == 0) _signal.Release();
+        }
+        return true;
+    }
+
+    public bool QueueOwnership(string action)
+    {
+        var update = new OwnershipUpdate(OwnershipUpdate.CurrentVersion, action);
+        update.Validate();
+        if (IsClosed) return false;
+        lock (_queueLock)
+        {
+            if (IsClosed) return false;
+            // A release must follow every preceding move and press on the wire.
+            if (_latestMove is { } move) { _reliable.Enqueue(new(move, null, null)); _latestMove = null; }
+            _reliable.Enqueue(new(null, null, update));
             if (_reliable.Count > 4096) { Close(); return false; }
             if (_signal.CurrentCount == 0) _signal.Release();
         }
@@ -128,7 +165,7 @@ public sealed class PeerSession : IDisposable
                         if (_reliable.Count != 0) outbound = _reliable.Dequeue();
                         else if (_latestMove is { } move)
                         {
-                            outbound = new(move, null);
+                            outbound = new(move, null, null);
                             _latestMove = null;
                         }
                         else outbound = null;
@@ -138,6 +175,8 @@ public sealed class PeerSession : IDisposable
                         await _channel.SendInputAsync(input, _stop.Token);
                     else if (outbound.Value.Layout is { } layout)
                         await _channel.SendControlAsync(new { type = "layout", layout }, _stop.Token);
+                    else if (outbound.Value.Ownership is { } ownership)
+                        await _channel.SendControlAsync(new { type = "ownership", ownership }, _stop.Token);
                 }
                 if (Environment.TickCount64 - _lastPing >= 2000)
                 {
@@ -183,6 +222,14 @@ public sealed class PeerSession : IDisposable
                                 ?? throw new InvalidDataException("Empty layout payload");
                             update.Validate();
                             _onLayout(this, update);
+                            break;
+                        case "ownership":
+                            if (!control.TryGetProperty("ownership", out var ownerPayload))
+                                throw new InvalidDataException("Missing ownership payload");
+                            var ownerUpdate = ownerPayload.Deserialize<OwnershipUpdate>()
+                                ?? throw new InvalidDataException("Empty ownership payload");
+                            ownerUpdate.Validate();
+                            _onOwnership(this, ownerUpdate);
                             break;
                         default:
                             throw new InvalidDataException("Unknown control message");

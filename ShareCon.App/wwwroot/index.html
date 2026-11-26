@@ -25,6 +25,8 @@
     .active-pill.remote { background: #185a68; color: #c7fff8; }
     .emergency { border: 1px solid #fba8a8; border-radius: 9px; background: #b52838; color: white; font-weight: 700; padding: 9px 15px; white-space: nowrap; }
     .emergency:hover { background: #9b1e2e; }
+    .shutdown { border: 1px solid #7890ad; border-radius: 9px; background: #263d5d; color: #e6eef9; font-weight: 700; padding: 9px 13px; white-space: nowrap; }
+    .shutdown:hover { background: #345477; }
     main { max-width: 1280px; padding: 26px 22px 56px; margin: auto; }
     .intro { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 18px; }
     .intro h2 { font-size: 24px; letter-spacing: -.025em; margin-bottom: 6px; }
@@ -109,6 +111,7 @@
     <div class="top-actions">
       <span id="active-pill" class="active-pill">正在读取状态…</span>
       <button id="return-home" class="emergency" type="button" title="立即停止远程控制并切回本机">紧急切回本机</button>
+      <button id="shutdown" class="shutdown" type="button" title="断开连接、释放按键并退出 ShareCon">关闭 ShareCon</button>
     </div>
   </header>
   <main>
@@ -155,7 +158,7 @@
             <form id="pair-form" autocomplete="off">
               <div class="section-label">连接到另一台设备</div>
               <div class="field"><label for="peer-host">设备地址</label><input id="peer-host" name="host" inputmode="url" required placeholder="例如 192.168.1.20:端口" spellcheck="false" maxlength="255"></div>
-              <div class="field"><label for="peer-code">对方显示的配对码</label><input id="peer-code" name="code" required placeholder="粘贴 22 位配对码" spellcheck="false" maxlength="32" autocapitalize="off"></div>
+              <div class="field"><label for="peer-code">对方显示的配对码</label><input id="peer-code" name="code" required type="text" inputmode="numeric" pattern="[0-9]{5}" minlength="5" maxlength="5" autocomplete="one-time-code" placeholder="输入 5 位数字配对码" spellcheck="false"></div>
               <div class="form-actions"><button id="pair-submit" class="primary" type="submit">开始配对</button></div>
             </form>
           </div>
@@ -175,7 +178,8 @@
       const CANVAS_MARGIN = 360;
       const state = { status: null, discovered: [], discoveryLoaded: false, discoveryError: null,
         positions: new Map(), dirty: new Set(), dragging: null, working: false, refreshing: false,
-        firstLayout: true, originX: CANVAS_MARGIN, originY: CANVAS_MARGIN, originReady: false, toastTimer: 0 };
+        firstLayout: true, originX: CANVAS_MARGIN, originY: CANVAS_MARGIN, originReady: false,
+        shuttingDown: false, toastTimer: 0 };
 
       function toast(message, error = false) {
         const node = $("toast");
@@ -256,6 +260,7 @@
         const peers = Array.isArray(status.peers) ? status.peers : [];
         const connected = peers.filter((peer) => peer.connected);
         const active = peers.find((peer) => peer.deviceId === status.activeDeviceId);
+        const incoming = peers.find((peer) => peer.deviceId === status.incomingControllerDeviceId);
         text("local-name", status.name || status.deviceId);
         text("local-platform", platformName(status.platform));
         text("listen-port", status.listenPort);
@@ -266,8 +271,9 @@
         badge("inject-badge", status.permissions?.inject ? "已允许" : "需要权限", status.permissions?.inject ? "good" : "warn");
         badge("connection-badge", `${connected.length} 台已连接`, connected.length ? "good" : "");
         const pill = $("active-pill");
-        pill.textContent = active ? `正在控制 ${peerName(active)}` : "正在控制本机";
-        pill.classList.toggle("remote", Boolean(active));
+        pill.textContent = active ? `正在控制 ${peerName(active)}` :
+          incoming ? `正由 ${peerName(incoming)} 控制本机` : "正在控制本机";
+        pill.classList.toggle("remote", Boolean(active || incoming));
         $("permission-note").textContent = status.permissions?.error
           ? `输入捕获未启动：${status.permissions.error}`
           : captureReady && status.permissions?.inject
@@ -324,11 +330,17 @@
                 : "对端控制本机受限，请检查本机输入注入和对端输入捕获权限。";
               details.append(note);
             }
+            if (peer.busy) {
+              const note = document.createElement("div"); note.className = "peer-capability-note";
+              note.textContent = "对端正由另一台设备控制；释放控制权后可再次从屏幕边缘切换。";
+              details.append(note);
+            }
           }
           const actions = document.createElement("div"); actions.className = "peer-actions";
           const status = document.createElement("span");
-          status.className = `badge ${controlLimited ? "warn" : canControl ? "good" : ""}`.trim();
+          status.className = `badge ${controlLimited || peer.busy ? "warn" : canControl ? "good" : ""}`.trim();
           status.textContent = !peer.connected ? "未连接" :
+            peer.busy ? "已连接 · 对端忙碌" :
             controlLimited ? "已连接 · 控制受限" :
             canControl ? "已连接 · 可控制" : "已连接";
           const button = document.createElement("button"); button.type = "button";
@@ -566,7 +578,7 @@
       }
 
       async function refresh() {
-        if (state.refreshing) return;
+        if (state.refreshing || state.shuttingDown) return;
         state.refreshing = true;
         try {
           const [statusResult, discoveryResult] = await Promise.allSettled([request("/api/status"), request("/api/discovery")]);
@@ -595,6 +607,22 @@
       }
 
       $("return-home").addEventListener("click", () => perform("/api/return-home", {}, "已切回本机"));
+      $("shutdown").addEventListener("click", async () => {
+        if (state.working || state.shuttingDown ||
+            !window.confirm("关闭 ShareCon？所有连接将断开，已按下的按键会释放。")) return;
+        state.working = true;
+        $("shutdown").disabled = true;
+        try {
+          await request("/api/shutdown", {});
+          state.shuttingDown = true;
+          text("active-pill", "ShareCon 已关闭");
+          badge("connection-badge", "已关闭");
+          toast("ShareCon 已关闭，可以关闭此页面");
+        } catch (error) {
+          $("shutdown").disabled = false;
+          toast(error.message || "关闭失败", true);
+        } finally { state.working = false; }
+      });
       $("permissions").addEventListener("click", () => perform("/api/permissions", {}, "已请求系统权限，请按系统提示操作"));
       $("generate-code").addEventListener("click", () => perform("/api/pair-code", {}, "配对码已生成"));
       $("save-layout").addEventListener("click", saveLayout);
@@ -611,7 +639,7 @@
         if (await perform("/api/pair", { host, code }, "设备配对成功")) $("peer-code").value = "";
       });
       if (!loopback) { toast("管理界面只能从本机 localhost 访问", true); }
-      else { refresh(); setInterval(() => { if (!state.dragging && !state.working) refresh(); else renderPairCode(); }, 2000); }
+      else { refresh(); setInterval(() => { if (state.shuttingDown) return; if (!state.dragging && !state.working) refresh(); else renderPairCode(); }, 2000); }
     })();
   </script>
 </body>

@@ -63,7 +63,8 @@ try
     await Until(() => platformB.RemoteActive && platformA.Received.Any(x =>
         x.Kind == InputKind.Move && x.X >= 990 && x.Y == 400), "reverse physical controller");
     platformB.Emit(new(InputKind.Move, 0, 400, 20, 0, 0, now));
-    await Until(() => !platformB.RemoteActive, "reverse controller returns home");
+    await Until(() => !platformB.RemoteActive && !platformA.InboundActive,
+        "reverse controller returns home and releases the receiver");
 
     platformA.Emit(new(InputKind.Move, 995, 400, 0, 0, 0, now));
     platformA.Emit(new(InputKind.Move, 1005, 400, 10, 0, 0, now));
@@ -141,6 +142,9 @@ try
     await TestLegacyLayoutMigration(root);
     await TestMacClippedEdges(root);
     await TestCapabilityRenegotiation(root);
+    await TestOwnershipContention(root);
+    await TestPairAttemptLimit(root);
+    await TestConcurrentPairCommit(root);
 }
 finally
 {
@@ -184,6 +188,17 @@ static bool CanControlPointer(ShareConService service, string id)
 
 static string ActiveId(ShareConService service) =>
     JsonSerializer.SerializeToElement(service.Status()).GetProperty("activeDeviceId").GetString()!;
+
+static string? IncomingControllerId(ShareConService service) =>
+    JsonSerializer.SerializeToElement(service.Status()).GetProperty("incomingControllerDeviceId").GetString();
+
+static bool PeerBusy(ShareConService service, string id)
+{
+    var status = JsonSerializer.SerializeToElement(service.Status());
+    foreach (var peer in status.GetProperty("peers").EnumerateArray())
+        if (peer.GetProperty("deviceId").GetString() == id) return peer.GetProperty("busy").GetBoolean();
+    return false;
+}
 
 static async Task TestSixDevices(string root)
 {
@@ -408,22 +423,182 @@ static async Task TestCapabilityRenegotiation(string root)
     Console.WriteLine("PASS: Mac capture and Windows receive permission changes renegotiate live sessions");
 }
 
+static async Task TestOwnershipContention(string root)
+{
+    const string aId = "00000000000000000000000000000041";
+    const string bId = "00000000000000000000000000000042";
+    const string cId = "00000000000000000000000000000043";
+    var used = new HashSet<int>();
+    int Port() { int p; do p = FreePort(); while (!used.Add(p)); return p; }
+    int aPort = Port(), bPort = Port(), cPort = Port();
+    var aStore = new SettingsStore(Path.Combine(root, "owner-a"));
+    var bStore = new SettingsStore(Path.Combine(root, "owner-b"));
+    var cStore = new SettingsStore(Path.Combine(root, "owner-c"));
+    aStore.Save(new AppSettings { DeviceId = aId, ListenPort = aPort });
+    bStore.Save(new AppSettings { DeviceId = bId, ListenPort = bPort });
+    cStore.Save(new AppSettings { DeviceId = cId, ListenPort = cPort });
+    var aPlatform = new FakePlatform("macos");
+    var bPlatform = new FakePlatform("windows");
+    var cPlatform = new FakePlatform("windows");
+    await using var a = new ShareConService(aPlatform, aStore, false);
+    await using var b = new ShareConService(bPlatform, bStore, false);
+    await using var c = new ShareConService(cPlatform, cStore, false);
+    a.Start(); b.Start(); c.Start();
+    string code = JsonSerializer.SerializeToElement(b.GeneratePairCode()).GetProperty("code").GetString()!;
+    await a.PairAsync($"127.0.0.1:{bPort}", code);
+    code = JsonSerializer.SerializeToElement(b.GeneratePairCode()).GetProperty("code").GetString()!;
+    await c.PairAsync($"127.0.0.1:{bPort}", code);
+    await Until(() => IsConnected(b, aId) && IsConnected(b, cId), "three-way sessions");
+
+    long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    aPlatform.Emit(new(InputKind.Move, 995, 400, 0, 0, 0, now));
+    aPlatform.Emit(new(InputKind.Move, 1005, 400, 10, 0, 0, now));
+    await Until(() => aPlatform.RemoteActive && bPlatform.InboundActive &&
+        IncomingControllerId(b) == aId, "first inbound controller owns Windows");
+    aPlatform.Emit(new(InputKind.KeyDown, 0, 0, 0, 0, 0x04, now));
+    await Until(() => bPlatform.Received.Any(e => e.Kind == InputKind.KeyDown && e.Code == 0x04),
+        "owner key reaches receiver");
+
+    // The receiver's own physical input must never become outbound control
+    // while an inbound peer owns its desktop.
+    bPlatform.Emit(new(InputKind.Move, 0, 400, -10, 0, 0, now));
+    bPlatform.Emit(new(InputKind.KeyDown, 0, 0, 0, 0, 0x08, now));
+    Check(!bPlatform.RemoteActive && IncomingControllerId(b) == aId,
+        "receiver physical input does not fight its inbound owner");
+
+    // A second controller tries to claim the same desktop. Its held key is
+    // replayed after crossing, but must never be injected on B.
+    cPlatform.Emit(new(InputKind.KeyDown, 0, 0, 0, 0, 0x07, now));
+    cPlatform.Emit(new(InputKind.Move, 995, 400, 0, 0, 0, now));
+    cPlatform.Emit(new(InputKind.Move, 1005, 400, 10, 0, 0, now));
+    await Until(() => PeerBusy(c, bId) && !cPlatform.RemoteActive,
+        "second controller receives busy and returns home");
+    Check(!bPlatform.Received.Any(e => e.Kind == InputKind.KeyDown && e.Code == 0x07) &&
+        IncomingControllerId(b) == aId, "busy receiver rejects every event from second controller");
+    cPlatform.Emit(new(InputKind.KeyUp, 0, 0, 0, 0, 0x07, now));
+
+    aPlatform.Emit(new(InputKind.KeyUp, 0, 0, 0, 0, 0x04, now));
+    aPlatform.Emit(new(InputKind.Move, 1005, 400, -60, 0, 0, now));
+    await Until(() => !aPlatform.RemoteActive && !bPlatform.InboundActive &&
+        !PeerBusy(c, bId), "owner release announces availability to blocked peer");
+    cPlatform.Emit(new(InputKind.Move, 995, 400, 0, 0, 0, now));
+    cPlatform.Emit(new(InputKind.Move, 1005, 400, 10, 0, 0, now));
+    await Until(() => cPlatform.RemoteActive && bPlatform.InboundActive &&
+        IncomingControllerId(b) == cId, "blocked peer gains ownership after release");
+
+    int releasesBeforeUnrelatedClose = bPlatform.ReleaseCount;
+    b.Disconnect(aId);
+    await Until(() => !IsConnected(b, aId), "unrelated session closes");
+    Check(bPlatform.InboundActive && IncomingControllerId(b) == cId &&
+        bPlatform.ReleaseCount == releasesBeforeUnrelatedClose,
+        "unrelated disconnect does not release active owner's held state");
+
+    int releasesBeforeEmergency = bPlatform.ReleaseCount;
+    bPlatform.FailNextRelease(); // Simulate SendInput failing during pressed-key cleanup.
+    bPlatform.TriggerEmergency();
+    await Until(() => !bPlatform.InboundActive && !cPlatform.RemoteActive &&
+        !IsConnected(b, cId), "receiver emergency releases owner and disconnects");
+    Check(bPlatform.ReleaseCount > releasesBeforeEmergency,
+        "receiver emergency retries injected-state cleanup after a failed release");
+    Console.WriteLine("PASS: one inbound owner, denied controller returns, availability retry, unrelated close isolation, emergency release despite injection failure");
+}
+
+static async Task TestPairAttemptLimit(string root)
+{
+    const string aId = "00000000000000000000000000000051";
+    const string bId = "00000000000000000000000000000052";
+    int aPort = FreePort(), bPort;
+    do bPort = FreePort(); while (bPort == aPort);
+    var aStore = new SettingsStore(Path.Combine(root, "attempt-a"));
+    var bStore = new SettingsStore(Path.Combine(root, "attempt-b"));
+    aStore.Save(new AppSettings { DeviceId = aId, ListenPort = aPort });
+    bStore.Save(new AppSettings { DeviceId = bId, ListenPort = bPort });
+    await using var a = new ShareConService(new FakePlatform("windows"), aStore, false);
+    await using var b = new ShareConService(new FakePlatform("macos"), bStore, false);
+    a.Start(); b.Start();
+    string code = JsonSerializer.SerializeToElement(b.GeneratePairCode()).GetProperty("code").GetString()!;
+    Check(code.Length == 5 && code.All(ch => ch is >= '0' and <= '9'), "pair code has five ASCII digits");
+    string wrongCode = code == "00000" ? "00001" : "00000";
+    for (int i = 0; i < 5; i++)
+    {
+        bool failed = false;
+        try { await a.PairAsync($"127.0.0.1:{bPort}", wrongCode); }
+        catch { failed = true; }
+        Check(failed, "incorrect code rejected at attempt " + (i + 1));
+    }
+    var status = JsonSerializer.SerializeToElement(b.Status());
+    Check(status.GetProperty("pairCode").ValueKind == JsonValueKind.Null,
+        "exhausted pair code is hidden from the UI");
+    bool sixthFailed = false;
+    try { await a.PairAsync($"127.0.0.1:{bPort}", code); }
+    catch { sixthFailed = true; }
+    Check(sixthFailed && bStore.Load().Peers.Count == 0 && aStore.Load().Peers.Count == 0,
+        "correct sixth guess is rejected before pairing commits");
+
+    string freshCode = JsonSerializer.SerializeToElement(b.GeneratePairCode()).GetProperty("code").GetString()!;
+    await a.PairAsync($"127.0.0.1:{bPort}", freshCode);
+    await Until(() => IsConnected(a, bId) && IsConnected(b, aId),
+        "regenerated pair code resets bounded attempt budget");
+    Console.WriteLine("PASS: five-digit code, five-attempt limit, UI exhaustion, regeneration");
+}
+
+static async Task TestConcurrentPairCommit(string root)
+{
+    const string aId = "00000000000000000000000000000061";
+    const string bId = "00000000000000000000000000000062";
+    const string cId = "00000000000000000000000000000063";
+    var used = new HashSet<int>();
+    int Port() { int p; do p = FreePort(); while (!used.Add(p)); return p; }
+    int aPort = Port(), bPort = Port(), cPort = Port();
+    var aStore = new SettingsStore(Path.Combine(root, "commit-a"));
+    var bStore = new SettingsStore(Path.Combine(root, "commit-b"));
+    var cStore = new SettingsStore(Path.Combine(root, "commit-c"));
+    aStore.Save(new AppSettings { DeviceId = aId, ListenPort = aPort });
+    bStore.Save(new AppSettings { DeviceId = bId, ListenPort = bPort });
+    cStore.Save(new AppSettings { DeviceId = cId, ListenPort = cPort });
+    await using var a = new ShareConService(new FakePlatform("windows"), aStore, false);
+    await using var b = new ShareConService(new FakePlatform("macos"), bStore, false);
+    await using var c = new ShareConService(new FakePlatform("windows"), cStore, false);
+    a.Start(); b.Start(); c.Start();
+    string code = JsonSerializer.SerializeToElement(b.GeneratePairCode()).GetProperty("code").GetString()!;
+    async Task<bool> TryPair(ShareConService candidate)
+    {
+        try { await candidate.PairAsync($"127.0.0.1:{bPort}", code); return true; }
+        catch { return false; }
+    }
+    bool[] results = await Task.WhenAll(TryPair(a), TryPair(c));
+    Check(results.Count(success => success) == 1, "one-use code has exactly one committed winner");
+    string winnerId = results[0] ? aId : cId;
+    var winnerStore = results[0] ? aStore : cStore;
+    var loserStore = results[0] ? cStore : aStore;
+    await Until(() => IsConnected(b, winnerId), "winning pair session established");
+    Check(bStore.Load().Peers.Count == 1 && bStore.Load().Peers.Single().DeviceId == winnerId &&
+        winnerStore.Load().Peers.Count == 1 && loserStore.Load().Peers.Count == 0,
+        "encrypted commit acknowledgement prevents asymmetric local save");
+    Console.WriteLine("PASS: concurrent pairing commits once and rejected client saves no peer");
+}
+
 sealed class FakePlatform(string id, DisplayInfo? display = null,
     bool captureAllowed = true, bool injectAllowed = true) : IInputPlatform
 {
     private Action<InputEvent>? _onInput;
     private int _remote;
+    private int _inbound;
     private int _releases;
+    private int _failNextRelease;
     private int _captureAllowed = captureAllowed ? 1 : 0;
     private int _injectAllowed = injectAllowed ? 1 : 0;
     private readonly DisplayInfo _display = display ?? new("fake", 0, 0, 1000, 800, 1, 1000, 800);
     public string PlatformId => id;
+    public string? RuntimeError => null;
     public bool HasCapturePermission => Volatile.Read(ref _captureAllowed) != 0;
     public bool HasInjectPermission => Volatile.Read(ref _injectAllowed) != 0;
     public void SetCapturePermission(bool value) => Volatile.Write(ref _captureAllowed, value ? 1 : 0);
     public void SetInjectPermission(bool value) => Volatile.Write(ref _injectAllowed, value ? 1 : 0);
     public bool RemoteActive => Volatile.Read(ref _remote) != 0;
+    public bool InboundActive => Volatile.Read(ref _inbound) != 0;
     public int ReleaseCount => Volatile.Read(ref _releases);
+    public void FailNextRelease() => Volatile.Write(ref _failNextRelease, 1);
     public ConcurrentQueue<InputEvent> Received { get; } = new();
     public event Action? EmergencyRequested;
     public void TriggerEmergency() => EmergencyRequested?.Invoke();
@@ -437,6 +612,12 @@ sealed class FakePlatform(string id, DisplayInfo? display = null,
     public void StopCapture() => _onInput = null;
     public void Emit(InputEvent input) => _onInput?.Invoke(input);
     public void Inject(InputEvent input) => Received.Enqueue(input);
-    public void ReleaseAll() => Interlocked.Increment(ref _releases);
+    public void ReleaseAll()
+    {
+        Interlocked.Increment(ref _releases);
+        if (Interlocked.Exchange(ref _failNextRelease, 0) != 0)
+            throw new InvalidOperationException("Simulated SendInput release failure");
+    }
     public void SetRemoteActive(bool active) => Volatile.Write(ref _remote, active ? 1 : 0);
+    public void SetInboundControlActive(bool active) => Volatile.Write(ref _inbound, active ? 1 : 0);
 }

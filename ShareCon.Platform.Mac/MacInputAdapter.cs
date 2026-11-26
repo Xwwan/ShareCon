@@ -21,6 +21,7 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
     private readonly object _captureGate = new();
     private readonly object _injectGate = new();
     private readonly object _physicalGate = new();
+    private readonly object _modeGate = new();
     private readonly HashSet<int> _capturedModifiers = [];
     private readonly HashSet<int> _physicalKeys = [];
     private readonly HashSet<int> _physicalButtons = [];
@@ -32,13 +33,18 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
     private IntPtr _runLoop;
     private IntPtr _tap;
     private int _remoteActive;
+    private int _inboundActive;
     private int _captureRequested;
     private MacDisplayMap[] _displays = [];
     private QuartzNative.Point _cursor;
+    private QuartzNative.Point _remoteAnchor;
+    private QuartzNative.Point? _lastPhysicalPoint;
     private double _wheelRemainderX;
     private double _wheelRemainderY;
+    private string? _runtimeError;
 
     public string PlatformId => "macos";
+    public string? RuntimeError => Volatile.Read(ref _runtimeError);
     public event Action? EmergencyRequested;
 
     public bool HasCapturePermission => OperatingSystem.IsMacOS() &&
@@ -85,6 +91,7 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                 throw new InvalidOperationException("Input capture is already running.");
 
             GetDisplays();
+            Volatile.Write(ref _runtimeError, null);
             Volatile.Write(ref _captureRequested, 1);
             _onInput = onInput;
             _callbackRoot = OnTap;
@@ -116,6 +123,7 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
     {
         Volatile.Write(ref _captureRequested, 0);
         SetRemoteActive(false);
+        SetInboundControlActive(false);
         Thread? thread;
         lock (_captureGate)
         {
@@ -143,33 +151,62 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         }
     }
 
-    public void SetRemoteActive(bool active)
-    {
-        int next = active ? 1 : 0;
-        if (Interlocked.Exchange(ref _remoteActive, next) == next) return;
-        if (!OperatingSystem.IsMacOS()) return;
+    public void SetRemoteActive(bool active) => ChangeMode(active, inbound: false);
 
-        int[] keys, buttons;
-        lock (_physicalGate)
+    public void SetInboundControlActive(bool active) => ChangeMode(active, inbound: true);
+
+    private bool CaptureSuppressed => Volatile.Read(ref _remoteActive) != 0 ||
+        Volatile.Read(ref _inboundActive) != 0;
+
+    private void ChangeMode(bool active, bool inbound)
+    {
+        lock (_modeGate)
         {
-            keys = _physicalKeys.Where(k => k != 0x39).ToArray(); // Caps Lock toggles; do not synthesize it.
-            buttons = _physicalButtons.ToArray();
-        }
-        try
-        {
-            lock (_injectGate) BalanceLocalPhysicalState(keys, buttons, restoring: !active);
-        }
-        catch
-        {
-            // The local event stream must remain available even if synthetic balancing fails.
-            Volatile.Write(ref _remoteActive, 0);
-            if (active) NotifyEmergency();
+            bool wasSuppressed = CaptureSuppressed;
+            bool current = inbound ? Volatile.Read(ref _inboundActive) != 0 :
+                Volatile.Read(ref _remoteActive) != 0;
+            if (current == active) return;
+            if (active && !inbound)
+                _remoteAnchor = _lastPhysicalPoint ?? ReadCursorPoint();
+            if (active && inbound)
+                lock (_injectGate) _cursor = ReadCursorPoint();
+            if (inbound) Volatile.Write(ref _inboundActive, active ? 1 : 0);
+            else Volatile.Write(ref _remoteActive, active ? 1 : 0);
+            if (!OperatingSystem.IsMacOS()) return;
+
+            try
+            {
+                if (wasSuppressed != CaptureSuppressed)
+                {
+                    int[] keys, buttons;
+                    lock (_physicalGate)
+                    {
+                        keys = _physicalKeys.Where(k => k != 0x39).ToArray(); // Caps Lock toggles.
+                        buttons = _physicalButtons.ToArray();
+                    }
+                    lock (_injectGate)
+                        BalanceLocalPhysicalState(keys, buttons, restoring: !CaptureSuppressed);
+                }
+                if (active && !inbound) WarpCursor(_remoteAnchor);
+            }
+            catch
+            {
+                // A failed handoff must not strand physical input behind the tap.
+                if (inbound) Volatile.Write(ref _inboundActive, 0);
+                else Volatile.Write(ref _remoteActive, 0);
+                if (active)
+                {
+                    NotifyEmergency();
+                    throw;
+                }
+            }
         }
     }
 
     public void EmergencyReturn()
     {
         SetRemoteActive(false);
+        SetInboundControlActive(false);
         NotifyEmergency();
     }
 
@@ -275,7 +312,11 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         {
             bool unexpectedStop = Interlocked.Exchange(ref _captureRequested, 0) != 0 && started;
             if (unexpectedStop) EmergencyReturn();
-            else Volatile.Write(ref _remoteActive, 0);
+            else
+            {
+                Volatile.Write(ref _remoteActive, 0);
+                Volatile.Write(ref _inboundActive, 0);
+            }
             Volatile.Write(ref _tap, IntPtr.Zero);
             Volatile.Write(ref _runLoop, IntPtr.Zero);
             if (runLoop != IntPtr.Zero && source != IntPtr.Zero && mode != IntPtr.Zero)
@@ -302,6 +343,10 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                 return eventRef;
 
             bool wasRemote = Volatile.Read(ref _remoteActive) != 0;
+            bool wasSuppressed = CaptureSuppressed;
+            bool pointerMotion = type is MouseMoved or LeftDragged or RightDragged or OtherDragged;
+            if (pointerMotion && !wasRemote)
+                _lastPhysicalPoint = QuartzNative.CGEventGetLocation(eventRef);
 
             if (type == KeyDown && QuartzNative.CGEventGetIntegerValueField(eventRef, QuartzNative.KeyboardKeycode) == 53 &&
                 (QuartzNative.CGEventGetFlags(eventRef) & EmergencyFlags) == EmergencyFlags)
@@ -312,9 +357,19 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
 
             if (TryTranslate(type, eventRef, out InputEvent input))
                 _onInput?.Invoke(input);
+            if (pointerMotion && CaptureSuppressed)
+            {
+                // A session tap can discard delivery after WindowServer has moved
+                // the visible cursor. Restore the owner position without an event.
+                if (Volatile.Read(ref _inboundActive) != 0)
+                {
+                    lock (_injectGate) WarpCursor(_cursor);
+                }
+                else WarpCursor(_remoteAnchor);
+            }
             // The event that crosses back home must remain suppressed after the
             // service posts the mapped edge position.
-            return wasRemote || Volatile.Read(ref _remoteActive) != 0 ? IntPtr.Zero : eventRef;
+            return wasSuppressed || CaptureSuppressed ? IntPtr.Zero : eventRef;
         }
         catch
         {
@@ -506,6 +561,17 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         if (eventRef == IntPtr.Zero) return _cursor;
         try { return QuartzNative.CGEventGetLocation(eventRef); }
         finally { QuartzNative.CFRelease(eventRef); }
+    }
+
+    private void WarpCursor(QuartzNative.Point point)
+    {
+        // A session tap may run after WindowServer moves the cursor. If Quartz
+        // cannot restore it, end control instead of leaving both cursors active.
+        int error = QuartzNative.CGWarpMouseCursorPosition(point);
+        if (error == 0) return;
+        string message = $"macOS 无法固定本机鼠标位置 (CGError {error})；已执行紧急切回";
+        Volatile.Write(ref _runtimeError, message);
+        throw new InvalidOperationException(message);
     }
 
     private static bool IsModifier(int hid) => hid is >= 0xE0 and <= 0xE7;

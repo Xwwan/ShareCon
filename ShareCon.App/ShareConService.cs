@@ -3,6 +3,7 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
+using System.Text.Json;
 using ShareCon.Core;
 
 namespace ShareCon.App;
@@ -18,6 +19,8 @@ public sealed class ShareConService : IAsyncDisposable
     private readonly HashSet<string> _connecting = new(StringComparer.Ordinal);
     private readonly HashSet<int> _heldKeys = [];
     private readonly HashSet<int> _heldButtons = [];
+    private readonly HashSet<PeerSession> _waitingControllers = [];
+    private readonly HashSet<string> _busyPeers = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _handshakeSlots = new(8, 8);
     private TcpListener? _listener;
@@ -33,6 +36,9 @@ public sealed class ShareConService : IAsyncDisposable
     private double? _lastLocalX, _lastLocalY;
     private string? _pairCode;
     private DateTimeOffset _pairCodeExpires;
+    private long _pairCodeEpoch;
+    private int _pairAttempts;
+    private PeerSession? _inboundOwner;
     private bool _captureStarted;
     private string? _captureError;
 
@@ -158,6 +164,8 @@ public sealed class ShareConService : IAsyncDisposable
         lock (_gate)
         {
             var active = _switch.ActiveDeviceId;
+            bool pairWindowOpen = _pairCode is not null && _pairCodeExpires > DateTimeOffset.UtcNow &&
+                _pairAttempts < 5;
             return new
             {
                 deviceId = _settings.DeviceId,
@@ -166,11 +174,12 @@ public sealed class ShareConService : IAsyncDisposable
                 listenPort = _settings.ListenPort,
                 discoveryError = _discoveryError,
                 lanAddresses = LocalAddresses(),
-                pairCode = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCode : null,
-                pairCodeExpires = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCodeExpires : (DateTimeOffset?)null,
+                pairCode = pairWindowOpen ? _pairCode : null,
+                pairCodeExpires = pairWindowOpen ? _pairCodeExpires : (DateTimeOffset?)null,
                 permissions = new { capture = _platform.HasCapturePermission, inject = _platform.HasInjectPermission,
-                    captureStarted = _captureStarted, error = _captureError },
+                    captureStarted = _captureStarted, error = _captureError ?? _platform.RuntimeError },
                 activeDeviceId = active,
+                incomingControllerDeviceId = _inboundOwner?.Remote.DeviceId,
                 local = new { width = _localWidth, height = _localHeight, scale = _localScale,
                     layoutWidth = _localWidth / _localScale, layoutHeight = _localHeight / _localScale },
                 peers = _settings.Peers.Select(p =>
@@ -181,6 +190,7 @@ public sealed class ShareConService : IAsyncDisposable
                     {
                         deviceId = p.DeviceId, name = p.Name, host = p.Host, port = p.Port,
                         platform = p.PlatformId, connected,
+                        busy = _busyPeers.Contains(p.DeviceId),
                         canControlPointer = connected && session!.Capabilities.LocalToRemote.Pointer,
                         canControlKeyboard = connected && session!.Capabilities.LocalToRemote.Keyboard,
                         canReceivePointer = connected && session!.Capabilities.RemoteToLocal.Pointer,
@@ -228,6 +238,8 @@ public sealed class ShareConService : IAsyncDisposable
         {
             _pairCode = PairingCode.Generate();
             _pairCodeExpires = DateTimeOffset.UtcNow.AddMinutes(5);
+            _pairCodeEpoch++;
+            _pairAttempts = 0;
             return new { code = _pairCode, expires = _pairCodeExpires };
         }
     }
@@ -244,6 +256,17 @@ public sealed class ShareConService : IAsyncDisposable
             await WritePreludeAsync(stream, 1, _settings.DeviceId, timeout.Token);
             var localHello = LocalHello();
             var handshake = await SecureChannel.PairAsClientAsync(stream, localHello, code, timeout.Token);
+            // The PAKE proof authenticates the code, but the receiver must also
+            // finish its one-use window check and persist the pair. Wait for its
+            // encrypted acceptance before saving anything locally.
+            var accepted = await handshake.Channel.ReceiveAsync(timeout.Token);
+            if (accepted.Type != FrameType.Control)
+                throw new AuthenticationException("配对确认无效");
+            var confirmation = accepted.ReadControl<JsonElement>();
+            if (confirmation.ValueKind != JsonValueKind.Object ||
+                !confirmation.TryGetProperty("type", out var type) || type.GetString() != "pair-accepted" ||
+                !confirmation.TryGetProperty("version", out var version) || version.GetInt32() != 1)
+                throw new AuthenticationException("配对确认无效");
             if (handshake.Remote.DeviceId == _settings.DeviceId)
                 throw new AuthenticationException("不能与本机配对");
             lock (_gate)
@@ -361,13 +384,24 @@ public sealed class ShareConService : IAsyncDisposable
             var (mode, preludeId) = await ReadPreludeAsync(stream, timeout.Token);
             ChannelHandshake handshake;
             DeviceHello localHello = LocalHello();
+            long pairingEpoch = 0;
             if (mode == 1)
             {
                 string code;
                 lock (_gate)
+                {
                     code = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCode ?? "" : "";
-                if (code.Length == 0) throw new AuthenticationException("配对窗口未开启");
+                    if (code.Length == 0) throw new AuthenticationException("配对窗口未开启");
+                    // Five decimal digits cannot safely support unlimited online guesses.
+                    // Count every handshake start, including stalled or failed proofs.
+                    if (_pairAttempts >= 5) throw new AuthenticationException("配对尝试次数已用尽，请生成新配对码");
+                    _pairAttempts++;
+                    pairingEpoch = _pairCodeEpoch;
+                }
                 handshake = await SecureChannel.PairAsServerAsync(stream, localHello, code, timeout.Token);
+                lock (_gate)
+                    if (_pairCodeEpoch != pairingEpoch || _pairCode != code || _pairCodeExpires <= DateTimeOffset.UtcNow)
+                        throw new AuthenticationException("配对码已更新或过期");
             }
             else
             {
@@ -382,12 +416,17 @@ public sealed class ShareConService : IAsyncDisposable
             }
             if (handshake.Remote.DeviceId != preludeId || preludeId == _settings.DeviceId)
                 throw new AuthenticationException("握手设备 ID 不匹配");
+            bool pairedNow = mode == 1;
             lock (_gate)
             {
                 if (mode == 1)
                 {
+                    if (_pairCodeEpoch != pairingEpoch || _pairCode is null ||
+                        _pairCodeExpires <= DateTimeOffset.UtcNow)
+                        throw new AuthenticationException("配对窗口已关闭");
                     _pairCode = null;
                     _pairCodeExpires = DateTimeOffset.MinValue;
+                    _pairCodeEpoch++;
                     var host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
                     SavePeerLocked(handshake.Remote, host, handshake.Remote.ListenPort,
                         handshake.SharedSecret, pairInitiator: false);
@@ -398,8 +437,16 @@ public sealed class ShareConService : IAsyncDisposable
                     peer.Host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
                     UpdatePeerLocked(peer, handshake.Remote);
                 }
-                RegisterSessionLocked(client, handshake, localHello.Capabilities,
-                    bootstrapLegacy: mode != 1);
+                if (!pairedNow)
+                    RegisterSessionLocked(client, handshake, localHello.Capabilities,
+                        bootstrapLegacy: true);
+            }
+            if (pairedNow)
+            {
+                await handshake.Channel.SendControlAsync(new { type = "pair-accepted", version = 1 }, timeout.Token);
+                lock (_gate)
+                    RegisterSessionLocked(client, handshake, localHello.Capabilities,
+                        bootstrapLegacy: false);
             }
         }
         catch (Exception ex)
@@ -460,7 +507,7 @@ public sealed class ShareConService : IAsyncDisposable
             _store.Save(_settings);
         }
         var session = new PeerSession(client, handshake, localCapabilities,
-            OnRemoteInput, OnRemoteLayout, OnSessionClosed);
+            OnRemoteInput, OnRemoteLayout, OnOwnershipUpdate, OnSessionClosed);
         _sessions[handshake.Remote.DeviceId] = session;
         session.Start();
         if (peer.LayoutRevision > 0)
@@ -477,6 +524,9 @@ public sealed class ShareConService : IAsyncDisposable
             if (input.Kind == InputKind.KeyUp) _heldKeys.Remove(input.Code);
             if (input.Kind == InputKind.ButtonDown) _heldButtons.Add(input.Code);
             if (input.Kind == InputKind.ButtonUp) _heldButtons.Remove(input.Code);
+            // The low-level hook still reports physical presses while swallowing
+            // them. Keep the held snapshot current without moving the local cursor.
+            if (_inboundOwner is not null) return;
             if (input.Kind == InputKind.Move) HandleMoveLocked(input);
             else if (_switch.IsRemote)
             {
@@ -514,7 +564,27 @@ public sealed class ShareConService : IAsyncDisposable
         var step = _switch.Move(dx, dy);
         if (step.Switched)
         {
-            if (before != _settings.DeviceId) ReleaseHeldOnPeerLocked(before, input.Timestamp);
+            if (before != _settings.DeviceId)
+            {
+                ReleaseHeldOnPeerLocked(before, input.Timestamp);
+                QueueOwnershipReleaseLocked(before);
+            }
+            if (step.IsRemote && _busyPeers.Contains(step.DeviceId))
+            {
+                // A busy receiver has already declined control. Keep local input
+                // responsive until it announces that its current owner left.
+                var home = _switch.ReturnHome();
+                _platform.SetRemoteActive(false);
+                if (before != _settings.DeviceId)
+                {
+                    double x = _localMinX + home.PixelX, y = _localMinY + home.PixelY;
+                    _platform.Inject(input with { X = x, Y = y, DeltaX = 0, DeltaY = 0 });
+                    _lastLocalX = x;
+                    _lastLocalY = y;
+                }
+                NotifyWaitingAvailableLocked();
+                return;
+            }
             _platform.SetRemoteActive(step.IsRemote);
             if (step.IsRemote) ReplayHeldOnPeerLocked(step.DeviceId, step, input.Timestamp);
             else
@@ -523,6 +593,7 @@ public sealed class ShareConService : IAsyncDisposable
                     Y = _localMinY + step.PixelY, DeltaX = 0, DeltaY = 0 });
                 _lastLocalX = _localMinX + step.PixelX;
                 _lastLocalY = _localMinY + step.PixelY;
+                NotifyWaitingAvailableLocked();
             }
         }
         if (step.IsRemote)
@@ -584,17 +655,107 @@ public sealed class ShareConService : IAsyncDisposable
             session.QueueInput(new InputEvent(InputKind.ButtonUp, 0, 0, 0, 0, button, timestamp));
     }
 
+    private void QueueOwnershipReleaseLocked(string deviceId)
+    {
+        if (_sessions.TryGetValue(deviceId, out var session))
+            session.QueueOwnership(OwnershipUpdate.Release);
+    }
+
     private void OnRemoteInput(PeerSession session, InputEvent input)
     {
         lock (_gate)
         {
             if (!_sessions.TryGetValue(session.Remote.DeviceId, out var current) || current != session)
                 return;
+            if (_inboundOwner != session)
+            {
+                bool localOutboundWins = _switch.IsRemote &&
+                    string.CompareOrdinal(_settings.DeviceId, session.Remote.DeviceId) < 0;
+                if (_inboundOwner is not null || localOutboundWins)
+                {
+                    if (_waitingControllers.Add(session))
+                        session.QueueOwnership(OwnershipUpdate.Busy);
+                    return;
+                }
+                // Keep the OS hook suppressing physical input throughout an
+                // outbound-to-inbound handoff. Releasing outbound first would
+                // briefly let a physical move or held key reach the local OS.
+                try
+                {
+                    _platform.SetInboundControlActive(true);
+                    if (_switch.IsRemote)
+                        ReturnHomeLocked(notifyWaiters: false);
+                }
+                catch
+                {
+                    try { _platform.SetInboundControlActive(false); }
+                    catch { /* The session will close; the platform clears its flag first. */ }
+                    throw;
+                }
+                _waitingControllers.Remove(session);
+                _inboundOwner = session;
+                _lastLocalX = _lastLocalY = null;
+            }
             // Receiving a remote move uses our own virtual desktop origin.
             if (input.Kind is InputKind.Move or InputKind.ButtonDown or InputKind.ButtonUp)
                 input = input with { X = _localMinX + input.X, Y = _localMinY + input.Y };
             _platform.Inject(input);
         }
+    }
+
+    private void OnOwnershipUpdate(PeerSession session, OwnershipUpdate update)
+    {
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(session.Remote.DeviceId, out var current) || current != session)
+                return;
+            switch (update.Action)
+            {
+                case OwnershipUpdate.Release:
+                    if (_inboundOwner == session) ReleaseInboundOwnerLocked();
+                    break;
+                case OwnershipUpdate.Busy:
+                    _busyPeers.Add(session.Remote.DeviceId);
+                    if (_switch.ActiveDeviceId == session.Remote.DeviceId) ReturnHomeLocked();
+                    break;
+                case OwnershipUpdate.Available:
+                    _busyPeers.Remove(session.Remote.DeviceId);
+                    break;
+            }
+        }
+    }
+
+    private void ReleaseInboundOwnerLocked()
+    {
+        if (_inboundOwner is null) return;
+        _inboundOwner = null;
+        // Exactly one source can have injected state. Release it before the
+        // physical input stream becomes visible on this desktop again.
+        try { _platform.ReleaseAll(); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"远端按键释放失败：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            // Even if injection is blocked by a privileged window, never leave
+            // the user's physical mouse and keyboard swallowed by the hook.
+            try { _platform.SetInboundControlActive(false); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"本机输入恢复失败：{ex.GetType().Name}: {ex.Message}");
+            }
+            _lastLocalX = _lastLocalY = null;
+            NotifyWaitingAvailableLocked();
+        }
+    }
+
+    private void NotifyWaitingAvailableLocked()
+    {
+        if (_inboundOwner is not null || _switch.IsRemote) return;
+        foreach (var waiting in _waitingControllers)
+            waiting.QueueOwnership(OwnershipUpdate.Available);
+        _waitingControllers.Clear();
     }
 
     private void OnRemoteLayout(PeerSession session, LayoutUpdate update)
@@ -628,17 +789,32 @@ public sealed class ShareConService : IAsyncDisposable
         {
             if (!_sessions.TryGetValue(session.Remote.DeviceId, out var current) || current != session) return;
             _sessions.Remove(session.Remote.DeviceId);
-            if (_switch.ActiveDeviceId == session.Remote.DeviceId) ReturnHomeLocked();
-            _platform.ReleaseAll();
+            _waitingControllers.Remove(session);
+            _busyPeers.Remove(session.Remote.DeviceId);
+            try
+            {
+                if (_switch.ActiveDeviceId == session.Remote.DeviceId) ReturnHomeLocked();
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"断线切回失败：{ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                if (_inboundOwner == session) ReleaseInboundOwnerLocked();
+            }
         }
     }
 
-    private void ReturnHomeLocked()
+    private void ReturnHomeLocked(bool notifyWaiters = true)
     {
         bool wasRemote = _switch.IsRemote;
         long timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         if (wasRemote)
+        {
             ReleaseHeldOnPeerLocked(_switch.ActiveDeviceId, timestamp);
+            QueueOwnershipReleaseLocked(_switch.ActiveDeviceId);
+        }
         var home = _switch.ReturnHome();
         _platform.SetRemoteActive(false);
         if (wasRemote)
@@ -658,6 +834,7 @@ public sealed class ShareConService : IAsyncDisposable
             }
         }
         else _lastLocalX = _lastLocalY = null;
+        if (notifyWaiters) NotifyWaitingAvailableLocked();
     }
 
     public void EmergencyReturn()
@@ -665,11 +842,39 @@ public sealed class ShareConService : IAsyncDisposable
         PeerSession[] sessions;
         lock (_gate)
         {
-            ReturnHomeLocked();
+            try { ReturnHomeLocked(); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"紧急切回失败：{ex.GetType().Name}: {ex.Message}");
+            }
             sessions = [.. _sessions.Values];
         }
-        foreach (var session in sessions) session.Close();
-        _platform.ReleaseAll();
+        foreach (var session in sessions)
+        {
+            try { session.Close(); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"紧急断开失败：{ex.GetType().Name}: {ex.Message}");
+            }
+        }
+        try { _platform.ReleaseAll(); }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"紧急按键释放失败：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            try { _platform.SetRemoteActive(false); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"紧急恢复出站输入失败：{ex.GetType().Name}: {ex.Message}");
+            }
+            try { _platform.SetInboundControlActive(false); }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"紧急恢复本机输入失败：{ex.GetType().Name}: {ex.Message}");
+            }
+        }
     }
 
     public void Disconnect(string deviceId)

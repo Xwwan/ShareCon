@@ -96,6 +96,18 @@ public static class Program
             service.RequestPermissions();
             return Results.Json(service.Status());
         });
+        app.MapPost("/api/shutdown", (HttpContext context) =>
+        {
+            // Finish the authenticated response before stopping Kestrel. The
+            // enclosing await using then disposes the service and releases input.
+            context.Response.OnCompleted(() =>
+            {
+                app.Lifetime.StopApplication();
+                return Task.CompletedTask;
+            });
+            service.EmergencyReturn();
+            return Results.Json(new { ok = true });
+        });
 
         Console.WriteLine($"ShareCon 管理界面：{address}");
         Console.WriteLine($"输入通信端口：{service.ListenPort}/TCP");

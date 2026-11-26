@@ -61,6 +61,9 @@ internal static class QuartzNative
     internal static extern Point CGEventGetLocation(IntPtr eventRef);
 
     [DllImport(CoreGraphics)]
+    internal static extern int CGWarpMouseCursorPosition(Point position);
+
+    [DllImport(CoreGraphics)]
     internal static extern ulong CGEventGetFlags(IntPtr eventRef);
 
     [DllImport(CoreGraphics)]

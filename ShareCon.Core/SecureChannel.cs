@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,25 +10,16 @@ namespace ShareCon.Core;
 
 public static partial class PairingCode
 {
-    public static string Generate() => Encode(RandomNumberGenerator.GetBytes(16));
+    public static string Generate() => RandomNumberGenerator.GetInt32(100000)
+        .ToString("D5", CultureInfo.InvariantCulture);
 
-    public static string Encode(ReadOnlySpan<byte> secret)
-    {
-        if (secret.Length != 16) throw new ArgumentException("Pairing secret must be 128 bits");
-        return Convert.ToBase64String(secret).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-    }
-
-    public static byte[] Decode(string code)
+    public static void Validate(string code)
     {
         if (code is null || !CodePattern().IsMatch(code))
-            throw new FormatException("Pairing code must be 22 base64url characters");
-        byte[] value = Convert.FromBase64String(code.Replace('-', '+').Replace('_', '/') + "==");
-        if (value.Length != 16 || Encode(value) != code)
-            throw new FormatException("Invalid pairing code");
-        return value;
+            throw new FormatException("Pairing code must be exactly five ASCII digits");
     }
 
-    [GeneratedRegex("^[A-Za-z0-9_-]{22}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("\\A[0-9]{5}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex CodePattern();
 }
 
@@ -36,8 +28,8 @@ public sealed record ChannelHandshake(
     NegotiatedCapabilities Capabilities, byte[] SharedSecret);
 
 /// <summary>
-/// Version 1 authenticated TCP stream. ECDH P-256 gives a fresh key per connection;
-/// HMAC authenticates both sides with a 128-bit pairing code or a stored peer secret.
+/// Version 2 authenticated TCP stream. First pairing uses SRP-6a with a five-digit
+/// code; reconnect uses P-256 ECDH authenticated with the stored peer secret.
 /// Frames use directional AES-256-GCM keys and exact sequence counters.
 /// </summary>
 public sealed class SecureChannel : IAsyncDisposable
@@ -60,40 +52,146 @@ public sealed class SecureChannel : IAsyncDisposable
 
     public static Task<ChannelHandshake> PairAsClientAsync(Stream stream, DeviceHello local,
         string pairingCode, CancellationToken cancellationToken = default) =>
-        HandshakeAsClientAsync(stream, local, PairingCode.Decode(pairingCode), true, null, cancellationToken);
+        PairClientAsync(stream, local, pairingCode, cancellationToken);
 
     public static Task<ChannelHandshake> PairAsServerAsync(Stream stream, DeviceHello local,
-        string pairingCode, CancellationToken cancellationToken = default)
-    {
-        byte[] secret = PairingCode.Decode(pairingCode);
-        return HandshakeAsServerAsync(stream, local, _ => secret, true, cancellationToken);
-    }
+        string pairingCode, CancellationToken cancellationToken = default) =>
+        PairServerAsync(stream, local, pairingCode, cancellationToken);
 
     public static Task<ChannelHandshake> ConnectAsClientAsync(Stream stream, DeviceHello local,
         byte[] sharedSecret, string? expectedPeerId = null, CancellationToken cancellationToken = default) =>
-        HandshakeAsClientAsync(stream, local, sharedSecret, false, expectedPeerId, cancellationToken);
+        HandshakeAsClientAsync(stream, local, sharedSecret, expectedPeerId, cancellationToken);
 
     public static Task<ChannelHandshake> ConnectAsServerAsync(Stream stream, DeviceHello local,
         byte[] sharedSecret, CancellationToken cancellationToken = default) =>
-        HandshakeAsServerAsync(stream, local, _ => sharedSecret, false, cancellationToken);
+        HandshakeAsServerAsync(stream, local, _ => sharedSecret, cancellationToken);
 
     /// <summary>Look up an established secret by claimed device ID; the claim is authenticated before return.</summary>
     public static Task<ChannelHandshake> ConnectAsServerAsync(Stream stream, DeviceHello local,
         Func<DeviceHello, byte[]?> secretLookup, CancellationToken cancellationToken = default) =>
-        HandshakeAsServerAsync(stream, local, secretLookup, false, cancellationToken);
+        HandshakeAsServerAsync(stream, local, secretLookup, cancellationToken);
 
     private sealed record Offer(int Version, string Mode, DeviceHello Hello, string Nonce, string PublicKey);
     private sealed record ChallengePayload(int Version, string Mode, DeviceHello Hello, string Nonce, string PublicKey);
     private sealed record Challenge(ChallengePayload Payload, string Proof);
     private sealed record ClientProof(string Proof);
     private sealed record ServerAck(string Proof);
+    private sealed record PairChallengePayload(int Version, string Mode, DeviceHello Hello,
+        string Nonce, string Salt, string PublicKey);
+    private sealed record PairChallenge(PairChallengePayload Payload);
+
+    private const string PairMode = "pair-srp6a-sha256";
+
+    private static async Task<ChannelHandshake> PairClientAsync(Stream stream, DeviceHello local,
+        string code, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        local.Validate();
+        PairingCode.Validate(code);
+        var a = Srp6a.NewPrivate();
+        var clientPublic = Srp6a.ClientPublic(a);
+        var offer = new Offer(Protocol.Version, PairMode, local,
+            Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
+            Srp6a.EncodePublic(clientPublic));
+        byte[] offerBytes = JsonSerializer.SerializeToUtf8Bytes(offer);
+        await WritePlainAsync(stream, offerBytes, ct).ConfigureAwait(false);
+
+        var challenge = JsonSerializer.Deserialize<PairChallenge>(
+            await ReadPlainAsync(stream, ct).ConfigureAwait(false))
+            ?? throw new InvalidDataException("Missing pairing challenge");
+        if (challenge.Payload is null || challenge.Payload.Version != Protocol.Version ||
+            challenge.Payload.Mode != PairMode || challenge.Payload.Hello is null ||
+            challenge.Payload.Nonce is null || challenge.Payload.Salt is null ||
+            challenge.Payload.PublicKey is null)
+            throw new InvalidDataException("Invalid pairing challenge");
+        challenge.Payload.Hello.Validate();
+        byte[] salt = Srp6a.DecodeSalt(challenge.Payload.Salt);
+        var serverPublic = Srp6a.DecodePublic(challenge.Payload.PublicKey);
+        byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(challenge.Payload);
+        byte[] premaster = Srp6a.ClientSecret(code, salt, a, clientPublic, serverPublic);
+        byte[] pairKey = PairSessionKey(premaster, offerBytes, payloadBytes);
+        try
+        {
+            string proof = ComputeProof(pairKey, "pair-client", offerBytes, payloadBytes);
+            await WritePlainAsync(stream, JsonSerializer.SerializeToUtf8Bytes(new ClientProof(proof)), ct)
+                .ConfigureAwait(false);
+            var ack = JsonSerializer.Deserialize<ServerAck>(
+                await ReadPlainAsync(stream, ct).ConfigureAwait(false))
+                ?? throw new InvalidDataException("Missing pairing acknowledgement");
+            VerifyProof(pairKey, "pair-server", offerBytes, payloadBytes, ack.Proof);
+            return CompleteHandshake(stream, local, challenge.Payload.Hello, pairKey,
+                premaster, offerBytes, payloadBytes, pairing: true, isClient: true);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pairKey);
+            CryptographicOperations.ZeroMemory(premaster);
+        }
+    }
+
+    private static async Task<ChannelHandshake> PairServerAsync(Stream stream, DeviceHello local,
+        string code, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        local.Validate();
+        PairingCode.Validate(code);
+        byte[] offerBytes = await ReadPlainAsync(stream, ct).ConfigureAwait(false);
+        var offer = JsonSerializer.Deserialize<Offer>(offerBytes)
+            ?? throw new InvalidDataException("Missing pairing offer");
+        if (offer.Version != Protocol.Version || offer.Mode != PairMode || offer.Hello is null ||
+            offer.Nonce is null || offer.PublicKey is null)
+            throw new InvalidDataException("Unsupported protocol or invalid pairing offer");
+        offer.Hello.Validate();
+        var clientPublic = Srp6a.DecodePublic(offer.PublicKey);
+        byte[] salt = Srp6a.NewSalt();
+        var b = Srp6a.NewPrivate();
+        var verifier = Srp6a.Verifier(code, salt);
+        var serverPublic = Srp6a.ServerPublic(b, verifier);
+        var payload = new PairChallengePayload(Protocol.Version, PairMode, local,
+            Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
+            Convert.ToBase64String(salt), Srp6a.EncodePublic(serverPublic));
+        byte[] payloadBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+        await WritePlainAsync(stream, JsonSerializer.SerializeToUtf8Bytes(new PairChallenge(payload)), ct)
+            .ConfigureAwait(false);
+        byte[] premaster = Srp6a.ServerSecret(b, verifier, clientPublic, serverPublic);
+        byte[] pairKey = PairSessionKey(premaster, offerBytes, payloadBytes);
+        try
+        {
+            var response = JsonSerializer.Deserialize<ClientProof>(
+                await ReadPlainAsync(stream, ct).ConfigureAwait(false))
+                ?? throw new InvalidDataException("Missing client pairing proof");
+            try { VerifyProof(pairKey, "pair-client", offerBytes, payloadBytes, response.Proof); }
+            catch (AuthenticationException)
+            {
+                // One online guess has failed. Send no server proof to an unauthenticated client.
+                await WritePlainAsync(stream, JsonSerializer.SerializeToUtf8Bytes(new ServerAck("")), ct)
+                    .ConfigureAwait(false);
+                throw;
+            }
+            await WritePlainAsync(stream, JsonSerializer.SerializeToUtf8Bytes(
+                new ServerAck(ComputeProof(pairKey, "pair-server", offerBytes, payloadBytes))), ct)
+                .ConfigureAwait(false);
+            return CompleteHandshake(stream, local, offer.Hello, pairKey,
+                premaster, offerBytes, payloadBytes, pairing: true, isClient: false);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pairKey);
+            CryptographicOperations.ZeroMemory(premaster);
+        }
+    }
+
+    private static byte[] PairSessionKey(byte[] premaster, byte[] offer, byte[] payload) =>
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, premaster, 32,
+            SHA256.HashData(Concat(offer, payload)),
+            Encoding.UTF8.GetBytes("ShareCon v2 SRP session key"));
 
     private static async Task<ChannelHandshake> HandshakeAsClientAsync(Stream stream, DeviceHello local,
-        byte[] secret, bool pairing, string? expectedPeerId, CancellationToken ct)
+        byte[] secret, string? expectedPeerId, CancellationToken ct)
     {
         ValidateHandshakeArguments(stream, local, secret);
         using var ecdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
-        string mode = pairing ? "pair" : "connect";
+        const string mode = "connect";
         var offer = new Offer(Protocol.Version, mode, local,
             Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
             Convert.ToBase64String(ecdh.ExportSubjectPublicKeyInfo()));
@@ -120,11 +218,11 @@ public sealed class SecureChannel : IAsyncDisposable
         VerifyProof(secret, "ack", offerBytes, payloadBytes, ack.Proof);
         byte[] keyMaterial = DeriveEcdh(ecdh, challenge.Payload.PublicKey);
         return CompleteHandshake(stream, local, challenge.Payload.Hello, secret,
-            keyMaterial, offerBytes, payloadBytes, pairing, isClient: true);
+            keyMaterial, offerBytes, payloadBytes, pairing: false, isClient: true);
     }
 
     private static async Task<ChannelHandshake> HandshakeAsServerAsync(Stream stream, DeviceHello local,
-        Func<DeviceHello, byte[]?> secretLookup, bool pairing, CancellationToken ct)
+        Func<DeviceHello, byte[]?> secretLookup, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(secretLookup);
@@ -132,7 +230,7 @@ public sealed class SecureChannel : IAsyncDisposable
         byte[] offerBytes = await ReadPlainAsync(stream, ct).ConfigureAwait(false);
         var offer = JsonSerializer.Deserialize<Offer>(offerBytes)
             ?? throw new InvalidDataException("Missing offer");
-        string mode = pairing ? "pair" : "connect";
+        const string mode = "connect";
         if (offer.Version != Protocol.Version || offer.Mode != mode || offer.Hello is null ||
             offer.Nonce is null || offer.PublicKey is null)
             throw new InvalidDataException("Unsupported protocol or invalid offer");
@@ -156,7 +254,7 @@ public sealed class SecureChannel : IAsyncDisposable
             .ConfigureAwait(false);
         byte[] keyMaterial = DeriveEcdh(ecdh, offer.PublicKey);
         return CompleteHandshake(stream, local, offer.Hello, secret,
-            keyMaterial, offerBytes, payloadBytes, pairing, isClient: false);
+            keyMaterial, offerBytes, payloadBytes, pairing: false, isClient: false);
     }
 
     private static ChannelHandshake CompleteHandshake(Stream stream, DeviceHello local, DeviceHello remote,
@@ -164,10 +262,10 @@ public sealed class SecureChannel : IAsyncDisposable
         bool pairing, bool isClient)
     {
         byte[] transcript = SHA256.HashData(Concat(offerBytes, payloadBytes));
-        byte[] clientToServer = Kdf(ecdhMaterial, secret, "ShareCon v1 client->server", transcript);
-        byte[] serverToClient = Kdf(ecdhMaterial, secret, "ShareCon v1 server->client", transcript);
+        byte[] clientToServer = Kdf(ecdhMaterial, secret, "ShareCon v2 client->server", transcript);
+        byte[] serverToClient = Kdf(ecdhMaterial, secret, "ShareCon v2 server->client", transcript);
         byte[] pairedSecret = pairing
-            ? Kdf(ecdhMaterial, secret, "ShareCon v1 paired secret", transcript)
+            ? Kdf(ecdhMaterial, secret, "ShareCon v2 paired secret", transcript)
             : (byte[])secret.Clone();
         CryptographicOperations.ZeroMemory(ecdhMaterial);
         var channel = new SecureChannel(stream,
@@ -196,12 +294,13 @@ public sealed class SecureChannel : IAsyncDisposable
 
     private static string ComputeProof(byte[] secret, string role, byte[] offer, byte[] payload)
     {
-        byte[] message = Concat(Encoding.UTF8.GetBytes("ShareCon v1 " + role), offer, payload);
+        byte[] message = Concat(Encoding.UTF8.GetBytes("ShareCon v2 " + role), offer, payload);
         return Convert.ToBase64String(HMACSHA256.HashData(secret, message));
     }
 
     private static void VerifyProof(byte[] secret, string role, byte[] offer, byte[] payload, string encoded)
     {
+        if (encoded is null) throw new AuthenticationException("Missing authentication proof");
         byte[] expected = Convert.FromBase64String(ComputeProof(secret, role, offer, payload));
         byte[] supplied;
         try { supplied = Convert.FromBase64String(encoded); }

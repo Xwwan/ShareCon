@@ -20,6 +20,8 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     private const uint KeyUp = 2, ScanCode = 8, ExtendedKey = 1;
     private const int SmXVirtual = 76, SmYVirtual = 77, SmCxVirtual = 78, SmCyVirtual = 79;
     private readonly object _pressedLock = new();
+    private readonly object _modeLock = new();
+    private readonly object _inboundCursorLock = new();
     private readonly HashSet<int> _pressedKeys = [];
     private readonly HashSet<int> _pressedButtons = [];
     private readonly HashSet<int> _physicalKeys = [];
@@ -30,10 +32,13 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     private HookProc? _mouseProc, _keyProc;
     private Action<InputEvent>? _onInput;
     private int _remoteActive;
+    private int _inboundActive;
     private int _emergencyModifiers;
     private int _disposed;
     private int _anchorX, _anchorY, _lastX, _lastY;
     private int _warpPending;
+    private int _inboundX, _inboundY, _inboundWarpPending;
+    private string? _runtimeError;
     private readonly long _unixBase = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private readonly long _monotonicBase = Stopwatch.GetTimestamp();
 
@@ -44,6 +49,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     }
 
     public string PlatformId => "windows";
+    public string? RuntimeError => Volatile.Read(ref _runtimeError);
     public bool HasCapturePermission => Environment.UserInteractive && GetPhysicalCursorPos(out _);
     public bool HasInjectPermission
     {
@@ -118,6 +124,8 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     public void StopCapture()
     {
         if (_hookThread is null) return;
+        SetRemoteActive(false);
+        SetInboundControlActive(false);
         if (!PostThreadMessage(_threadId, WmQuit, IntPtr.Zero, IntPtr.Zero))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Cannot stop input hook thread");
         if (!_hookThread.Join(TimeSpan.FromSeconds(2)))
@@ -128,22 +136,62 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
 
     public void SetRemoteActive(bool value)
     {
-        var old = Interlocked.Exchange(ref _remoteActive, value ? 1 : 0);
-        if (old == (value ? 1 : 0)) return;
-        if (value)
+        lock (_modeLock)
         {
-            _anchorX = GetSystemMetrics(SmXVirtual) + GetSystemMetrics(SmCxVirtual) / 2;
-            _anchorY = GetSystemMetrics(SmYVirtual) + GetSystemMetrics(SmCyVirtual) / 2;
-            Volatile.Write(ref _warpPending, 1);
-            if (!SetPhysicalCursorPos(_anchorX, _anchorY))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Cannot anchor local cursor");
+            bool oldSuppressed = CaptureSuppressed;
+            if ((Volatile.Read(ref _remoteActive) != 0) == value) return;
+            Volatile.Write(ref _remoteActive, value ? 1 : 0);
+            if (value)
+            {
+                _anchorX = GetSystemMetrics(SmXVirtual) + GetSystemMetrics(SmCxVirtual) / 2;
+                _anchorY = GetSystemMetrics(SmYVirtual) + GetSystemMetrics(SmCyVirtual) / 2;
+                Volatile.Write(ref _warpPending, 1);
+                if (!SetPhysicalCursorPos(_anchorX, _anchorY))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Cannot anchor local cursor");
+            }
+            else Volatile.Write(ref _warpPending, 0);
+            if (oldSuppressed != CaptureSuppressed) BalancePhysicalState(restoring: !CaptureSuppressed);
         }
-        else Volatile.Write(ref _warpPending, 0);
-        // Balance physical presses in the local desktop while their up/down events are suppressed.
+    }
+
+    public void SetInboundControlActive(bool value)
+    {
+        lock (_modeLock)
+        {
+            bool oldSuppressed = CaptureSuppressed;
+            if ((Volatile.Read(ref _inboundActive) != 0) == value) return;
+            if (value)
+            {
+                if (!GetPhysicalCursorPos(out var point))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    string message = $"Windows 无法读取鼠标位置 (Win32 {error})；已取消远端控制";
+                    Volatile.Write(ref _runtimeError, message);
+                    throw new System.ComponentModel.Win32Exception(error, message);
+                }
+                Volatile.Write(ref _runtimeError, null);
+                lock (_inboundCursorLock)
+                {
+                    _inboundX = point.X;
+                    _inboundY = point.Y;
+                }
+            }
+            Volatile.Write(ref _inboundActive, value ? 1 : 0);
+            if (!value) Volatile.Write(ref _inboundWarpPending, 0);
+            if (oldSuppressed != CaptureSuppressed) BalancePhysicalState(restoring: !CaptureSuppressed);
+        }
+    }
+
+    private bool CaptureSuppressed => Volatile.Read(ref _remoteActive) != 0 ||
+        Volatile.Read(ref _inboundActive) != 0;
+
+    private void BalancePhysicalState(bool restoring)
+    {
+        // Balance physical presses while their subsequent up/down events are swallowed.
         lock (_pressedLock)
         {
-            foreach (var key in _physicalKeys) SendKeyRaw(key, !value);
-            foreach (var button in _physicalButtons) SendButtonRaw(button, !value);
+            foreach (var key in _physicalKeys) SendKeyRaw(key, restoring);
+            foreach (var button in _physicalButtons) SendButtonRaw(button, restoring);
         }
     }
 
@@ -154,11 +202,20 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         if ((data.Flags & LlmfhInjected) != 0) return CallNextHookEx(_mouseHook, code, wParam, lParam);
         var message = wParam.ToInt32();
         bool wasRemote = Volatile.Read(ref _remoteActive) != 0;
+        bool wasSuppressed = CaptureSuppressed;
+        if (message == WmMouseMove && Volatile.Read(ref _inboundWarpPending) != 0 &&
+            Volatile.Read(ref _inboundActive) != 0 &&
+            data.Point.X == Volatile.Read(ref _inboundX) &&
+            data.Point.Y == Volatile.Read(ref _inboundY))
+        {
+            Volatile.Write(ref _inboundWarpPending, 0);
+            return CallNextHookEx(_mouseHook, code, wParam, lParam);
+        }
         if (message == WmMouseMove && Volatile.Read(ref _warpPending) != 0)
         {
             Volatile.Write(ref _warpPending, 0);
             if (data.Point.X == _anchorX && data.Point.Y == _anchorY)
-                return CallNextHookEx(_mouseHook, code, wParam, lParam);
+                return wasSuppressed ? new IntPtr(1) : CallNextHookEx(_mouseHook, code, wParam, lParam);
         }
         if (message is WmLButtonDown or WmLButtonUp or WmRButtonDown or WmRButtonUp or
             WmMButtonDown or WmMButtonUp or WmXButtonDown or WmXButtonUp)
@@ -196,10 +253,36 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         if (message == WmMouseMove && !wasRemote)
         { _lastX = data.Point.X; _lastY = data.Point.Y; }
         if (input is { } e) SafeDispatch(e);
+        int inboundWarpError = -1;
+        if (message == WmMouseMove && Volatile.Read(ref _inboundActive) != 0)
+        {
+            lock (_inboundCursorLock)
+            {
+                if (data.Point.X != _inboundX || data.Point.Y != _inboundY)
+                {
+                    Volatile.Write(ref _inboundWarpPending, 1);
+                    if (!SetPhysicalCursorPos(_inboundX, _inboundY))
+                    {
+                        inboundWarpError = Marshal.GetLastWin32Error();
+                        Volatile.Write(ref _inboundWarpPending, 0);
+                    }
+                }
+            }
+        }
+        if (inboundWarpError >= 0)
+        {
+            Volatile.Write(ref _runtimeError,
+                $"Windows 无法固定本机鼠标位置 (Win32 {inboundWarpError})；已执行紧急切回");
+            // Leave the hook callback with physical input unsuppressed even if
+            // balancing a held key fails. The service closes the owner session.
+            try { SetRemoteActive(false); } catch { }
+            try { SetInboundControlActive(false); } catch { }
+            try { EmergencyRequested?.Invoke(); } catch { }
+        }
         // An event that returned from remote control must not reach Windows after
         // ShareCon has injected its edge position, or it can move the cursor back
         // to the local center anchor.
-        return wasRemote || Volatile.Read(ref _remoteActive) != 0
+        return wasSuppressed || CaptureSuppressed
             ? new IntPtr(1) : CallNextHookEx(_mouseHook, code, wParam, lParam);
     }
 
@@ -208,13 +291,14 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         if (code < 0) return CallNextHookEx(_keyHook, code, wParam, lParam);
         var data = Marshal.PtrToStructure<KbdllHookStruct>(lParam);
         if ((data.Flags & LlkhfInjected) != 0) return CallNextHookEx(_keyHook, code, wParam, lParam);
+        bool wasSuppressed = CaptureSuppressed;
         var message = wParam.ToInt32();
         var down = message == WmKeyDown || message == WmSysKeyDown;
         if (!down && message != WmKeyUp && message != WmSysKeyUp)
             return CallNextHookEx(_keyHook, code, wParam, lParam);
         var scan = (int)data.ScanCode | (((data.Flags & LlkhfExtended) != 0) ? 0x100 : 0);
         if (!ScanToHid.TryGetValue(scan, out var hid))
-            return Volatile.Read(ref _remoteActive) != 0 ? new IntPtr(1) : CallNextHookEx(_keyHook, code, wParam, lParam);
+            return wasSuppressed || CaptureSuppressed ? new IntPtr(1) : CallNextHookEx(_keyHook, code, wParam, lParam);
         lock (_pressedLock)
         {
             if (down) _physicalKeys.Add(hid);
@@ -226,11 +310,12 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         if (down && hid == 0x45 && (_emergencyModifiers & 7) == 7)
         {
             SetRemoteActive(false);
+            SetInboundControlActive(false);
             EmergencyRequested?.Invoke();
             return new IntPtr(1);
         }
         SafeDispatch(New(down ? InputKind.KeyDown : InputKind.KeyUp, code: hid));
-        return Volatile.Read(ref _remoteActive) != 0 ? new IntPtr(1) : CallNextHookEx(_keyHook, code, wParam, lParam);
+        return wasSuppressed || CaptureSuppressed ? new IntPtr(1) : CallNextHookEx(_keyHook, code, wParam, lParam);
     }
 
     private void SetModifier(int bit, bool down)
@@ -242,7 +327,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     private void SafeDispatch(InputEvent input)
     {
         try { _onInput?.Invoke(input); }
-        catch { SetRemoteActive(false); EmergencyRequested?.Invoke(); }
+        catch { SetRemoteActive(false); SetInboundControlActive(false); EmergencyRequested?.Invoke(); }
     }
 
     private InputEvent New(InputKind kind, double x = 0, double y = 0, double dx = 0, double dy = 0, int code = 0)
@@ -255,7 +340,16 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         switch (input.Kind)
         {
             case InputKind.Move:
-                SendMousePosition(input.X, input.Y);
+                if (Volatile.Read(ref _inboundActive) != 0)
+                {
+                    lock (_inboundCursorLock)
+                    {
+                        _inboundX = (int)Math.Round(input.X);
+                        _inboundY = (int)Math.Round(input.Y);
+                        SendMousePosition(input.X, input.Y);
+                    }
+                }
+                else SendMousePosition(input.X, input.Y);
                 break;
             case InputKind.Wheel:
                 if (input.DeltaY != 0) SendMouse(Wheel, (uint)(int)Math.Round(input.DeltaY * 120));
@@ -353,6 +447,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         SetRemoteActive(false);
+        SetInboundControlActive(false);
         StopCapture();
         ReleaseAll();
     }

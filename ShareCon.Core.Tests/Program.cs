@@ -1,8 +1,10 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using ShareCon.Core;
 
@@ -19,12 +21,19 @@ await Run("input wire format", () =>
     Throws<InvalidDataException>(() => invalidKey.Encode());
     return Task.CompletedTask;
 });
-await Run("pairing code strength and canonical decoding", () =>
+await Run("pairing code is exactly five ASCII digits", () =>
 {
-    string code = PairingCode.Generate();
-    Equal(22, code.Length);
-    Equal(code, PairingCode.Encode(PairingCode.Decode(code)));
-    Throws<FormatException>(() => PairingCode.Decode("123456"));
+    for (int i = 0; i < 1000; i++)
+    {
+        string code = PairingCode.Generate();
+        Equal(5, code.Length);
+        Check(code.All(c => c is >= '0' and <= '9'));
+        PairingCode.Validate(code);
+    }
+    PairingCode.Validate("00000");
+    PairingCode.Validate("99999");
+    foreach (string invalid in new[] { "", "1234", "123456", "12 34", "１２３４５", "-1234", "12345\n" })
+        Throws<FormatException>(() => PairingCode.Validate(invalid));
     return Task.CompletedTask;
 });
 await Run("directional capability negotiation", () =>
@@ -116,18 +125,35 @@ await Run("paired channel, reconnect, replay and tamper", async () =>
     string code = PairingCode.Generate();
     var (leftTcp, rightTcp) = await TcpPair();
     await using (var left = new RecordingStream(leftTcp.GetStream()))
+    await using (var right = new RecordingStream(rightTcp.GetStream()))
     {
-        var serverTask = SecureChannel.PairAsServerAsync(rightTcp.GetStream(), Hello("right"), code);
+        left.RecordWrites = true;
+        right.RecordWrites = true;
+        var serverTask = SecureChannel.PairAsServerAsync(right, Hello("right"), code);
         var clientTask = SecureChannel.PairAsClientAsync(left, Hello("left"), code);
         var client = await clientTask;
         var server = await serverTask;
         Equal("right", client.Remote.DeviceId);
         Equal("left", server.Remote.DeviceId);
+        Equal(32, client.SharedSecret.Length);
         Check(client.SharedSecret.SequenceEqual(server.SharedSecret));
-        Check(!client.SharedSecret.SequenceEqual(PairingCode.Decode(code)));
+        Check(!client.SharedSecret.SequenceEqual(SHA256.HashData(Encoding.ASCII.GetBytes(code))));
+        Equal(4, left.Captured.Count); // offer and client proof, each written as header + JSON
+        Equal(4, right.Captured.Count); // challenge and server acknowledgement
+        byte[][] pairWrites = left.Captured.Select(x => x.ToArray()).ToArray();
+        using (var challenge = JsonDocument.Parse(right.Captured[1]))
+        {
+            Check(!challenge.RootElement.TryGetProperty("Proof", out _));
+            Check(!challenge.RootElement.TryGetProperty("Verifier", out _));
+            var payload = challenge.RootElement.GetProperty("Payload");
+            Check(!payload.TryGetProperty("Code", out _));
+            Check(!payload.TryGetProperty("Verifier", out _));
+            Equal(Protocol.Version, payload.GetProperty("Version").GetInt32());
+            Equal("pair-srp6a-sha256", payload.GetProperty("Mode").GetString());
+        }
         var input = new InputEvent(InputKind.KeyDown, 0, 0, 0, 0, 0x04,
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        left.RecordWrites = true;
+        left.Captured.Clear();
         await client.Channel.SendInputAsync(input);
         Equal(input, (await server.Channel.ReceiveAsync()).ReadInput());
         byte[] wire = left.Captured.SelectMany(x => x).ToArray();
@@ -155,6 +181,18 @@ await Run("paired channel, reconnect, replay and tamper", async () =>
             await c.Channel.DisposeAsync();
             await s.Channel.DisposeAsync();
         }
+
+        // Replaying a recorded offer and client proof against a fresh salt/B must fail.
+        var (replayLeft, replayRight) = await TcpPair();
+        using (replayLeft) using (replayRight)
+        {
+            var replayServer = SecureChannel.PairAsServerAsync(replayRight.GetStream(), Hello("right"), code);
+            await replayLeft.GetStream().WriteAsync(pairWrites[0]);
+            await replayLeft.GetStream().WriteAsync(pairWrites[1]);
+            await replayLeft.GetStream().WriteAsync(pairWrites[2]);
+            await replayLeft.GetStream().WriteAsync(pairWrites[3]);
+            await ThrowsAsync<AuthenticationException>(async () => await replayServer);
+        }
     }
     leftTcp.Dispose();
     rightTcp.Dispose();
@@ -165,13 +203,59 @@ await Run("wrong pairing code rejected", async () =>
     using (left) using (right)
     using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
     {
+        const string serverCode = "01234";
+        const string clientCode = "56789";
         var serverTask = SecureChannel.PairAsServerAsync(right.GetStream(), Hello("right"),
-            PairingCode.Generate(), timeout.Token);
+            serverCode, timeout.Token);
         await ThrowsAsync<AuthenticationException>(async () => await SecureChannel.PairAsClientAsync(
-            left.GetStream(), Hello("left"), PairingCode.Generate(), timeout.Token));
-        left.Close();
-        try { await serverTask; }
-        catch (Exception ex) when (ex is EndOfStreamException or IOException or OperationCanceledException) { }
+            left.GetStream(), Hello("left"), clientCode, timeout.Token));
+        await ThrowsAsync<AuthenticationException>(async () => await serverTask);
+    }
+});
+await Run("pairing rejects invalid SRP public value", async () =>
+{
+    var (left, right) = await TcpPair();
+    using (left) using (right)
+    {
+        var serverTask = SecureChannel.PairAsServerAsync(right.GetStream(), Hello("right"), "12345");
+        byte[] offer = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Version = Protocol.Version,
+            Mode = "pair-srp6a-sha256",
+            Hello = Hello("left"),
+            Nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
+            PublicKey = Convert.ToBase64String(new byte[256])
+        });
+        byte[] length = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(length, offer.Length);
+        await left.GetStream().WriteAsync(length);
+        await left.GetStream().WriteAsync(offer);
+        await ThrowsAsync<AuthenticationException>(async () => await serverTask);
+    }
+});
+await Run("pairing rejects tampered challenge salt", async () =>
+{
+    var (left, right) = await TcpPair();
+    using (left) using (right)
+    await using (var serverWire = new RecordingStream(right.GetStream()))
+    {
+        bool tampered = false;
+        serverWire.RewriteWrite = bytes =>
+        {
+            byte[] marker = "\"Salt\":\""u8.ToArray();
+            int start = bytes.AsSpan().IndexOf(marker);
+            if (start < 0) return bytes;
+            byte[] changed = bytes.ToArray();
+            int digit = start + marker.Length;
+            changed[digit] = changed[digit] == (byte)'A' ? (byte)'B' : (byte)'A';
+            tampered = true;
+            return changed;
+        };
+        var serverTask = SecureChannel.PairAsServerAsync(serverWire, Hello("right"), "12345");
+        var clientTask = SecureChannel.PairAsClientAsync(left.GetStream(), Hello("left"), "12345");
+        await ThrowsAsync<AuthenticationException>(async () => await clientTask);
+        await ThrowsAsync<AuthenticationException>(async () => await serverTask);
+        Check(tampered);
     }
 });
 await Run("LAN discovery filters announcements and expires stale devices", async () =>
@@ -349,6 +433,7 @@ internal sealed class RecordingStream(Stream inner) : Stream
 {
     public Stream Inner => inner;
     public bool RecordWrites { get; set; }
+    public Func<byte[], byte[]>? RewriteWrite { get; set; }
     public List<byte[]> Captured { get; } = new();
     public override bool CanRead => inner.CanRead;
     public override bool CanSeek => inner.CanSeek;
@@ -365,8 +450,10 @@ internal sealed class RecordingStream(Stream inner) : Stream
     public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        if (RecordWrites) Captured.Add(buffer.ToArray());
-        await inner.WriteAsync(buffer, cancellationToken);
+        byte[] bytes = buffer.ToArray();
+        if (RewriteWrite is not null) bytes = RewriteWrite(bytes);
+        if (RecordWrites) Captured.Add(bytes.ToArray());
+        await inner.WriteAsync(bytes, cancellationToken);
     }
     protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
     public override ValueTask DisposeAsync() => inner.DisposeAsync();

@@ -5,7 +5,7 @@ namespace ShareCon.Core;
 
 public static class Protocol
 {
-    public const int Version = 1;
+    public const int Version = 2;
     public const int MaxHandshakeBytes = 16 * 1024;
     public const int MaxFrameBytes = 1024 * 1024;
 }

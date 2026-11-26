@@ -12,11 +12,15 @@ public interface IInputPlatform
     IReadOnlyList<DisplayInfo> GetDisplays();
     bool HasCapturePermission { get; }
     bool HasInjectPermission { get; }
+    string? RuntimeError { get; }
     void RequestPermissions();
     void StartCapture(Action<InputEvent> onInput);
     void StopCapture();
     void Inject(InputEvent input);
     void ReleaseAll();
     void SetRemoteActive(bool active);
+    /// <summary>Swallow local physical input while an authenticated peer owns this desktop.
+    /// Synthetic remote injection and the emergency shortcut must still work.</summary>
+    void SetInboundControlActive(bool active);
     event Action? EmergencyRequested;
 }
