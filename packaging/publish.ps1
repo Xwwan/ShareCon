@@ -3,6 +3,7 @@ param(
     [string]$Repository = 'Xwwan/ShareCon'
 )
 $ErrorActionPreference = 'Stop'
+if (-not $ConfirmPublish) { throw 'Explicit -ConfirmPublish approval is required' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $branch = 'release/v0.1.0-beta.1'
 $tag = 'v0.1.0-beta.1'
