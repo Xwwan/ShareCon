@@ -48,6 +48,7 @@ public sealed class SecureChannel : IAsyncDisposable
     private readonly SemaphoreSlim _sendLock = new(1, 1);
     private ulong _sendCounter;
     private ulong _receiveCounter;
+    private bool _sendFaulted;
     private bool _disposed;
 
     private SecureChannel(Stream stream, byte[] sendKey, byte[] receiveKey)
@@ -62,8 +63,11 @@ public sealed class SecureChannel : IAsyncDisposable
         HandshakeAsClientAsync(stream, local, PairingCode.Decode(pairingCode), true, null, cancellationToken);
 
     public static Task<ChannelHandshake> PairAsServerAsync(Stream stream, DeviceHello local,
-        string pairingCode, CancellationToken cancellationToken = default) =>
-        HandshakeAsServerAsync(stream, local, PairingCode.Decode(pairingCode), true, cancellationToken);
+        string pairingCode, CancellationToken cancellationToken = default)
+    {
+        byte[] secret = PairingCode.Decode(pairingCode);
+        return HandshakeAsServerAsync(stream, local, _ => secret, true, cancellationToken);
+    }
 
     public static Task<ChannelHandshake> ConnectAsClientAsync(Stream stream, DeviceHello local,
         byte[] sharedSecret, string? expectedPeerId = null, CancellationToken cancellationToken = default) =>
@@ -71,7 +75,12 @@ public sealed class SecureChannel : IAsyncDisposable
 
     public static Task<ChannelHandshake> ConnectAsServerAsync(Stream stream, DeviceHello local,
         byte[] sharedSecret, CancellationToken cancellationToken = default) =>
-        HandshakeAsServerAsync(stream, local, sharedSecret, false, cancellationToken);
+        HandshakeAsServerAsync(stream, local, _ => sharedSecret, false, cancellationToken);
+
+    /// <summary>Look up an established secret by claimed device ID; the claim is authenticated before return.</summary>
+    public static Task<ChannelHandshake> ConnectAsServerAsync(Stream stream, DeviceHello local,
+        Func<DeviceHello, byte[]?> secretLookup, CancellationToken cancellationToken = default) =>
+        HandshakeAsServerAsync(stream, local, secretLookup, false, cancellationToken);
 
     private sealed record Offer(int Version, string Mode, DeviceHello Hello, string Nonce, string PublicKey);
     private sealed record ChallengePayload(int Version, string Mode, DeviceHello Hello, string Nonce, string PublicKey);
@@ -115,9 +124,11 @@ public sealed class SecureChannel : IAsyncDisposable
     }
 
     private static async Task<ChannelHandshake> HandshakeAsServerAsync(Stream stream, DeviceHello local,
-        byte[] secret, bool pairing, CancellationToken ct)
+        Func<DeviceHello, byte[]?> secretLookup, bool pairing, CancellationToken ct)
     {
-        ValidateHandshakeArguments(stream, local, secret);
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(secretLookup);
+        local.Validate();
         byte[] offerBytes = await ReadPlainAsync(stream, ct).ConfigureAwait(false);
         var offer = JsonSerializer.Deserialize<Offer>(offerBytes)
             ?? throw new InvalidDataException("Missing offer");
@@ -126,6 +137,9 @@ public sealed class SecureChannel : IAsyncDisposable
             offer.Nonce is null || offer.PublicKey is null)
             throw new InvalidDataException("Unsupported protocol or invalid offer");
         offer.Hello.Validate();
+        byte[] secret = secretLookup(offer.Hello)
+            ?? throw new AuthenticationException("Unknown peer");
+        ValidateSecret(secret);
         using var ecdh = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
         var payload = new ChallengePayload(Protocol.Version, mode, local,
             Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
@@ -201,6 +215,11 @@ public sealed class SecureChannel : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(secret);
         hello.Validate();
+        ValidateSecret(secret);
+    }
+
+    private static void ValidateSecret(byte[] secret)
+    {
         if (secret.Length is < 16 or > 64) throw new ArgumentException("Secret must be at least 128 bits");
     }
 
@@ -253,22 +272,27 @@ public sealed class SecureChannel : IAsyncDisposable
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_sendFaulted) throw new IOException("Encrypted stream is no longer writable");
             if (_sendCounter == ulong.MaxValue) throw new InvalidOperationException("Sequence exhausted");
+            ulong counter = _sendCounter++;
             byte[] plain = new byte[payload.Length + 1];
             plain[0] = (byte)type;
             payload.CopyTo(plain, 1);
             byte[] encrypted = new byte[8 + plain.Length + 16];
-            BinaryPrimitives.WriteUInt64LittleEndian(encrypted, _sendCounter);
+            BinaryPrimitives.WriteUInt64LittleEndian(encrypted, counter);
             byte[] nonce = new byte[12];
-            BinaryPrimitives.WriteUInt64LittleEndian(nonce.AsSpan(4), _sendCounter);
+            BinaryPrimitives.WriteUInt64LittleEndian(nonce.AsSpan(4), counter);
             _sendCipher.Encrypt(nonce, plain, encrypted.AsSpan(8, plain.Length),
                 encrypted.AsSpan(8 + plain.Length, 16), encrypted.AsSpan(0, 8));
             byte[] header = new byte[4];
             BinaryPrimitives.WriteInt32LittleEndian(header, encrypted.Length);
-            await _stream.WriteAsync(header, ct).ConfigureAwait(false);
-            await _stream.WriteAsync(encrypted, ct).ConfigureAwait(false);
-            await _stream.FlushAsync(ct).ConfigureAwait(false);
-            _sendCounter++;
+            try
+            {
+                await _stream.WriteAsync(header, ct).ConfigureAwait(false);
+                await _stream.WriteAsync(encrypted, ct).ConfigureAwait(false);
+                await _stream.FlushAsync(ct).ConfigureAwait(false);
+            }
+            catch { _sendFaulted = true; throw; }
         }
         finally { _sendLock.Release(); }
     }

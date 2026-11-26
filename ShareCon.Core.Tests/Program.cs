@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -130,6 +131,7 @@ await Run("wrong pairing code rejected", async () =>
     }
 });
 Console.WriteLine($"PASS: {passed} core tests");
+if (args.Contains("--benchmark", StringComparer.Ordinal)) await Benchmark();
 
 static DeviceHello Hello(string id) => new(id, id, 1920, 1080, 1,
     new DeviceCapabilities(true, true, true, true, false, false), "windows");
@@ -143,6 +145,8 @@ static async Task<(TcpClient left, TcpClient right)> TcpPair()
     Task connecting = left.ConnectAsync(IPAddress.Loopback, port);
     TcpClient right = await listener.AcceptTcpClientAsync();
     await connecting;
+    left.NoDelay = true;
+    right.NoDelay = true;
     listener.Stop();
     return (left, right);
 }
@@ -183,6 +187,66 @@ static async Task ThrowsAsync<T>(Func<Task> action) where T : Exception
     try { await action(); }
     catch (T) { return; }
     throw new Exception($"Expected {typeof(T).Name}");
+}
+
+static async Task Benchmark()
+{
+    const int warmup = 100;
+    const int samples = 10000;
+    var (leftTcp, rightTcp) = await TcpPair();
+    using (leftTcp) using (rightTcp)
+    {
+        byte[] secret = RandomNumberGenerator.GetBytes(32);
+        var serverTask = SecureChannel.ConnectAsServerAsync(rightTcp.GetStream(), Hello("right"), secret);
+        var clientTask = SecureChannel.ConnectAsClientAsync(leftTcp.GetStream(), Hello("left"), secret, "right");
+        var client = await clientTask;
+        var server = await serverTask;
+        Task echo = Task.Run(async () =>
+        {
+            for (int i = 0; i < warmup + samples; i++)
+            {
+                var item = (await server.Channel.ReceiveAsync()).ReadInput();
+                await server.Channel.SendInputAsync(item);
+            }
+        });
+        var process = Process.GetCurrentProcess();
+        double[] durations = new double[samples];
+        long firstWorkingSet = 0;
+        TimeSpan firstCpu = default;
+        long firstTicks = 0;
+        for (int i = 0; i < warmup + samples; i++)
+        {
+            if (i == warmup)
+            {
+                process.Refresh();
+                firstWorkingSet = process.WorkingSet64;
+                firstCpu = process.TotalProcessorTime;
+                firstTicks = Stopwatch.GetTimestamp();
+            }
+            var item = new InputEvent(InputKind.Move, i, i, 1, 1, 0,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            long start = Stopwatch.GetTimestamp();
+            await client.Channel.SendInputAsync(item);
+            var returned = (await client.Channel.ReceiveAsync()).ReadInput();
+            Equal(item, returned);
+            if (i >= warmup)
+                durations[i - warmup] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+        await echo;
+        double wallMs = Stopwatch.GetElapsedTime(firstTicks).TotalMilliseconds;
+        process.Refresh();
+        double cpuPercentOneCore = (process.TotalProcessorTime - firstCpu).TotalMilliseconds / wallMs * 100;
+        long finalWorkingSet = process.WorkingSet64;
+        Array.Sort(durations);
+        Console.WriteLine("CORE BENCH: Windows loopback AES-GCM TCP echo, not OS input latency");
+        Console.WriteLine($"CORE BENCH: {samples} frames, RTT p50={durations[(int)(samples * .50)]:F3} ms, " +
+            $"p95={durations[(int)(samples * .95)]:F3} ms, max={durations[^1]:F3} ms");
+        Console.WriteLine($"CORE BENCH: CPU={cpuPercentOneCore:F1}% of one logical core, " +
+            $"working set start={firstWorkingSet / 1024.0 / 1024:F1} MiB, " +
+            $"end={finalWorkingSet / 1024.0 / 1024:F1} MiB, elapsed={wallMs:F0} ms");
+        await client.Channel.DisposeAsync();
+        await server.Channel.DisposeAsync();
+    }
 }
 
 internal sealed record Ping(string Kind, int Number);

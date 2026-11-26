@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ShareCon.Core/ShareCon.Core.csproj" />
+    <ProjectReference Include="../ShareCon.Platform.Windows/ShareCon.Platform.Windows.csproj" />
+    <ProjectReference Include="../ShareCon.Platform.Mac/ShareCon.Platform.Mac.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Update="wwwroot/index.html" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

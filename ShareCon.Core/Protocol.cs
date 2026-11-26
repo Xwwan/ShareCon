@@ -81,7 +81,7 @@ public sealed record DeviceCapabilities(
 
 public sealed record DeviceHello(
     string DeviceId, string Name, int Width, int Height, double Scale,
-    DeviceCapabilities Capabilities, string PlatformId)
+    DeviceCapabilities Capabilities, string PlatformId, int ListenPort = 43822)
 {
     public void Validate()
     {
@@ -90,7 +90,8 @@ public sealed record DeviceHello(
             Width is < 1 or > 100000 || Height is < 1 or > 100000 ||
             !double.IsFinite(Scale) || Scale is < 0.1 or > 16 ||
             Capabilities is null || string.IsNullOrWhiteSpace(PlatformId) ||
-            PlatformId.Length > 32 || PlatformId.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-')))
+            PlatformId.Length > 32 || PlatformId.Any(c => !(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '-')) ||
+            ListenPort is < 1 or > 65535)
             throw new InvalidDataException("Invalid device hello");
     }
 }

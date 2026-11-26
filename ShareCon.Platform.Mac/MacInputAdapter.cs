@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ShareCon.Core;
 
 namespace ShareCon.Platform.Mac;
@@ -19,7 +20,10 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
 
     private readonly object _captureGate = new();
     private readonly object _injectGate = new();
+    private readonly object _physicalGate = new();
     private readonly HashSet<int> _capturedModifiers = [];
+    private readonly HashSet<int> _physicalKeys = [];
+    private readonly HashSet<int> _physicalButtons = [];
     private readonly HashSet<int> _injectedKeys = [];
     private readonly HashSet<int> _injectedButtons = [];
     private QuartzNative.TapCallback? _callbackRoot;
@@ -28,6 +32,7 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
     private IntPtr _runLoop;
     private IntPtr _tap;
     private int _remoteActive;
+    private int _captureRequested;
     private MacDisplayMap[] _displays = [];
     private QuartzNative.Point _cursor;
     private double _wheelRemainderX;
@@ -47,8 +52,16 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         RequireMac();
         QuartzNative.CGRequestListenEventAccess();
         QuartzNative.CGRequestPostEventAccess();
-        // The System Settings Accessibility pane must also trust this executable.
-        // CGEventTapCreate will fail explicitly until that permission is granted.
+        if (!QuartzNative.AXIsProcessTrusted())
+        {
+            try
+            {
+                var settings = new ProcessStartInfo("/usr/bin/open") { UseShellExecute = false };
+                settings.ArgumentList.Add("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+                using Process? openedSettings = Process.Start(settings);
+            }
+            catch { /* The UI also provides the manual System Settings path. */ }
+        }
     }
 
     public IReadOnlyList<DisplayInfo> GetDisplays()
@@ -72,6 +85,7 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                 throw new InvalidOperationException("Input capture is already running.");
 
             GetDisplays();
+            Volatile.Write(ref _captureRequested, 1);
             _onInput = onInput;
             _callbackRoot = OnTap;
             var ready = new ManualResetEventSlim();
@@ -100,7 +114,8 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
 
     public void StopCapture()
     {
-        Volatile.Write(ref _remoteActive, 0);
+        Volatile.Write(ref _captureRequested, 0);
+        SetRemoteActive(false);
         Thread? thread;
         lock (_captureGate)
         {
@@ -119,15 +134,47 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                 _onInput = null;
                 _callbackRoot = null;
                 _capturedModifiers.Clear();
+                lock (_physicalGate)
+                {
+                    _physicalKeys.Clear();
+                    _physicalButtons.Clear();
+                }
             }
         }
     }
 
-    public void SetRemoteActive(bool active) => Volatile.Write(ref _remoteActive, active ? 1 : 0);
+    public void SetRemoteActive(bool active)
+    {
+        int next = active ? 1 : 0;
+        if (Interlocked.Exchange(ref _remoteActive, next) == next) return;
+        if (!OperatingSystem.IsMacOS()) return;
+
+        int[] keys, buttons;
+        lock (_physicalGate)
+        {
+            keys = _physicalKeys.Where(k => k != 0x39).ToArray(); // Caps Lock toggles; do not synthesize it.
+            buttons = _physicalButtons.ToArray();
+        }
+        try
+        {
+            lock (_injectGate) BalanceLocalPhysicalState(keys, buttons, restoring: !active);
+        }
+        catch
+        {
+            // The local event stream must remain available even if synthetic balancing fails.
+            Volatile.Write(ref _remoteActive, 0);
+            if (active) NotifyEmergency();
+        }
+    }
 
     public void EmergencyReturn()
     {
-        Volatile.Write(ref _remoteActive, 0);
+        SetRemoteActive(false);
+        NotifyEmergency();
+    }
+
+    private void NotifyEmergency()
+    {
         try { EmergencyRequested?.Invoke(); }
         catch { /* Never let a user callback unwind through Quartz. */ }
     }
@@ -169,9 +216,15 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         lock (_injectGate)
         {
             foreach (int button in _injectedButtons.ToArray())
-                InjectButton(button, false, double.NaN, double.NaN);
+            {
+                try { InjectButton(button, false, double.NaN, double.NaN); }
+                catch { /* Retain state for a later release attempt. */ }
+            }
             foreach (int key in _injectedKeys.OrderBy(k => k is >= 0xE0 and <= 0xE7).ToArray())
-                InjectKey(key, false);
+            {
+                try { InjectKey(key, false); }
+                catch { /* Retain state for a later release attempt. */ }
+            }
             _wheelRemainderX = _wheelRemainderY = 0;
         }
     }
@@ -207,7 +260,8 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
             Volatile.Write(ref _tap, tap);
             started = true;
             ready.Set();
-            QuartzNative.CFRunLoopRun();
+            if (Volatile.Read(ref _captureRequested) != 0)
+                QuartzNative.CFRunLoopRun();
         }
         catch (Exception error)
         {
@@ -216,11 +270,12 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                 onError(error);
                 ready.Set();
             }
-            else EmergencyReturn();
         }
         finally
         {
-            Volatile.Write(ref _remoteActive, 0);
+            bool unexpectedStop = Interlocked.Exchange(ref _captureRequested, 0) != 0 && started;
+            if (unexpectedStop) EmergencyReturn();
+            else Volatile.Write(ref _remoteActive, 0);
             Volatile.Write(ref _tap, IntPtr.Zero);
             Volatile.Write(ref _runLoop, IntPtr.Zero);
             if (runLoop != IntPtr.Zero && source != IntPtr.Zero && mode != IntPtr.Zero)
@@ -281,6 +336,11 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                 int button = type is LeftDown or LeftUp ? 1 : type is RightDown or RightUp ? 2 :
                     (int)QuartzNative.CGEventGetIntegerValueField(eventRef, QuartzNative.MouseButtonNumber) + 1;
                 if (button is < 1 or > 5) return false;
+                lock (_physicalGate)
+                {
+                    if (type is LeftDown or RightDown or OtherDown) _physicalButtons.Add(button);
+                    else _physicalButtons.Remove(button);
+                }
                 input = new(type is LeftDown or RightDown or OtherDown ? InputKind.ButtonDown : InputKind.ButtonUp,
                     x, y, 0, 0, button, now);
                 return true;
@@ -300,6 +360,11 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
                     else _capturedModifiers.Remove(hid);
                 }
                 else down = type == KeyDown;
+                lock (_physicalGate)
+                {
+                    if (down) _physicalKeys.Add(hid);
+                    else _physicalKeys.Remove(hid);
+                }
                 input = new(down ? InputKind.KeyDown : InputKind.KeyUp, x, y, 0, 0, hid, now);
                 return true;
             default:
@@ -324,8 +389,7 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         if (button is < 1 or > 5) return;
         if (double.IsFinite(x) && double.IsFinite(y))
             _cursor = PixelsToQuartz(x, y);
-        if (down) _injectedButtons.Add(button);
-        else if (!_injectedButtons.Remove(button)) return;
+        if (!down && !_injectedButtons.Contains(button)) return;
 
         uint type = button switch
         {
@@ -334,6 +398,8 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
             _ => down ? OtherDown : OtherUp
         };
         PostMouse(type, (uint)(button - 1));
+        if (down) _injectedButtons.Add(button);
+        else _injectedButtons.Remove(button);
     }
 
     private void InjectWheel(double dx, double dy)
@@ -354,10 +420,19 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
     private void InjectKey(int hid, bool down)
     {
         if (!MacKeyMap.TryGetMac(hid, out ushort virtualKey)) return;
+        bool wasHeld = _injectedKeys.Contains(hid);
+        if (!down && !wasHeld) return;
+        // Flags on the event must reflect the new modifier state; roll back if creation fails.
         if (down) _injectedKeys.Add(hid);
-        else if (!_injectedKeys.Remove(hid)) return;
+        else _injectedKeys.Remove(hid);
         IntPtr eventRef = QuartzNative.CGEventCreateKeyboardEvent(IntPtr.Zero, virtualKey, down);
-        Post(eventRef);
+        try { Post(eventRef); }
+        catch
+        {
+            if (wasHeld) _injectedKeys.Add(hid);
+            else _injectedKeys.Remove(hid);
+            throw;
+        }
     }
 
     private void PostMouse(uint type, uint button)
@@ -366,14 +441,14 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
         Post(eventRef);
     }
 
-    private void Post(IntPtr eventRef)
+    private void Post(IntPtr eventRef, ulong? flags = null)
     {
         if (eventRef == IntPtr.Zero)
             throw new InvalidOperationException("Core Graphics could not create an input event.");
         try
         {
             QuartzNative.CGEventSetIntegerValueField(eventRef, QuartzNative.SourceUserData, OwnEventMarker);
-            QuartzNative.CGEventSetFlags(eventRef, InjectedFlags());
+            QuartzNative.CGEventSetFlags(eventRef, flags ?? InjectedFlags());
             QuartzNative.CGEventPost(QuartzNative.SessionEventTap, eventRef);
         }
         finally { QuartzNative.CFRelease(eventRef); }
@@ -381,13 +456,55 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
 
     private ulong InjectedFlags()
     {
+        return FlagsFor(_injectedKeys);
+    }
+
+    private static ulong FlagsFor(IReadOnlySet<int> keys)
+    {
         ulong flags = 0;
-        if (_injectedKeys.Contains(0xE1) || _injectedKeys.Contains(0xE5)) flags |= ShiftFlag;
-        if (_injectedKeys.Contains(0xE0) || _injectedKeys.Contains(0xE4)) flags |= ControlFlag;
-        if (_injectedKeys.Contains(0xE2) || _injectedKeys.Contains(0xE6)) flags |= OptionFlag;
-        if (_injectedKeys.Contains(0xE3) || _injectedKeys.Contains(0xE7)) flags |= CommandFlag;
+        if (keys.Contains(0xE1) || keys.Contains(0xE5)) flags |= ShiftFlag;
+        if (keys.Contains(0xE0) || keys.Contains(0xE4)) flags |= ControlFlag;
+        if (keys.Contains(0xE2) || keys.Contains(0xE6)) flags |= OptionFlag;
+        if (keys.Contains(0xE3) || keys.Contains(0xE7)) flags |= CommandFlag;
         return flags;
     }
+
+    private void BalanceLocalPhysicalState(int[] keys, int[] buttons, bool restoring)
+    {
+        var localHeld = restoring ? new HashSet<int>() : new HashSet<int>(keys);
+        IEnumerable<int> orderedKeys = restoring ?
+            keys.OrderByDescending(IsModifier) : keys.OrderBy(IsModifier);
+        QuartzNative.Point cursor = ReadCursorPoint();
+
+        foreach (int key in orderedKeys)
+        {
+            if (!MacKeyMap.TryGetMac(key, out ushort virtualKey)) continue;
+            if (restoring) localHeld.Add(key);
+            else localHeld.Remove(key);
+            Post(QuartzNative.CGEventCreateKeyboardEvent(IntPtr.Zero, virtualKey, restoring), FlagsFor(localHeld));
+        }
+        foreach (int button in buttons)
+        {
+            uint type = button switch
+            {
+                1 => restoring ? LeftDown : LeftUp,
+                2 => restoring ? RightDown : RightUp,
+                _ => restoring ? OtherDown : OtherUp
+            };
+            Post(QuartzNative.CGEventCreateMouseEvent(IntPtr.Zero, type, cursor, (uint)(button - 1)),
+                FlagsFor(localHeld));
+        }
+    }
+
+    private QuartzNative.Point ReadCursorPoint()
+    {
+        IntPtr eventRef = QuartzNative.CGEventCreate(IntPtr.Zero);
+        if (eventRef == IntPtr.Zero) return _cursor;
+        try { return QuartzNative.CGEventGetLocation(eventRef); }
+        finally { QuartzNative.CFRelease(eventRef); }
+    }
+
+    private static bool IsModifier(int hid) => hid is >= 0xE0 and <= 0xE7;
 
     private (double X, double Y, double ScaleX, double ScaleY) QuartzToPixels(QuartzNative.Point p)
     {
@@ -408,17 +525,37 @@ public sealed class MacInputAdapter : IInputPlatform, IDisposable
             match.LogicalY + (y - match.Info.Y) / match.ScaleY);
     }
 
-    private static MacDisplayMap? FindByQuartz(MacDisplayMap[] displays, QuartzNative.Point p) =>
-        displays.FirstOrDefault(d => p.X >= d.LogicalX && p.X < d.LogicalX + d.LogicalWidth &&
-            p.Y >= d.LogicalY && p.Y < d.LogicalY + d.LogicalHeight)
-        ?? displays.OrderBy(d => DistanceSquared(p.X, p.Y, d.LogicalX, d.LogicalY,
-            d.LogicalWidth, d.LogicalHeight)).FirstOrDefault();
+    private static MacDisplayMap? FindByQuartz(MacDisplayMap[] displays, QuartzNative.Point p)
+    {
+        MacDisplayMap? nearest = null;
+        double bestDistance = double.PositiveInfinity;
+        foreach (MacDisplayMap display in displays)
+        {
+            if (p.X >= display.LogicalX && p.X < display.LogicalX + display.LogicalWidth &&
+                p.Y >= display.LogicalY && p.Y < display.LogicalY + display.LogicalHeight)
+                return display;
+            double distance = DistanceSquared(p.X, p.Y, display.LogicalX, display.LogicalY,
+                display.LogicalWidth, display.LogicalHeight);
+            if (distance < bestDistance) { nearest = display; bestDistance = distance; }
+        }
+        return nearest;
+    }
 
-    private static MacDisplayMap? FindByPixels(MacDisplayMap[] displays, double x, double y) =>
-        displays.FirstOrDefault(d => x >= d.Info.X && x < d.Info.X + d.Info.Width &&
-            y >= d.Info.Y && y < d.Info.Y + d.Info.Height)
-        ?? displays.OrderBy(d => DistanceSquared(x, y, d.Info.X, d.Info.Y,
-            d.Info.Width, d.Info.Height)).FirstOrDefault();
+    private static MacDisplayMap? FindByPixels(MacDisplayMap[] displays, double x, double y)
+    {
+        MacDisplayMap? nearest = null;
+        double bestDistance = double.PositiveInfinity;
+        foreach (MacDisplayMap display in displays)
+        {
+            if (x >= display.Info.X && x < display.Info.X + display.Info.Width &&
+                y >= display.Info.Y && y < display.Info.Y + display.Info.Height)
+                return display;
+            double distance = DistanceSquared(x, y, display.Info.X, display.Info.Y,
+                display.Info.Width, display.Info.Height);
+            if (distance < bestDistance) { nearest = display; bestDistance = distance; }
+        }
+        return nearest;
+    }
 
     private static double DistanceSquared(double x, double y, double left, double top, double width, double height)
     {

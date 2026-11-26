@@ -1,0 +1,576 @@
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text;
+using ShareCon.Core;
+
+namespace ShareCon.App;
+
+public sealed class ShareConService : IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly SettingsStore _store;
+    private readonly AppSettings _settings;
+    private readonly IInputPlatform _platform;
+    private readonly Dictionary<string, PeerSession> _sessions = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _connecting = new(StringComparer.Ordinal);
+    private readonly HashSet<int> _heldKeys = [];
+    private readonly HashSet<int> _heldButtons = [];
+    private readonly CancellationTokenSource _stop = new();
+    private TcpListener? _listener;
+    private Task? _acceptTask, _maintenanceTask;
+    private SwitchStateMachine _switch = null!;
+    private double _localMinX, _localMinY;
+    private int _localWidth, _localHeight;
+    private double _localScale;
+    private double? _lastLocalX, _lastLocalY;
+    private string? _pairCode;
+    private DateTimeOffset _pairCodeExpires;
+    private bool _captureStarted;
+    private string? _captureError;
+
+    public ShareConService(IInputPlatform platform, SettingsStore store)
+    {
+        _platform = platform;
+        _store = store;
+        _settings = store.Load();
+        RefreshDisplaysLocked();
+        _platform.EmergencyRequested += () => _ = Task.Run(EmergencyReturn);
+    }
+
+    public string DeviceId => _settings.DeviceId;
+    public int ListenPort => _settings.ListenPort;
+
+    public void Start()
+    {
+        TryStartCapture();
+        _listener = new TcpListener(IPAddress.Any, ListenPort);
+        _listener.Start();
+        _acceptTask = Task.Run(AcceptLoopAsync);
+        _maintenanceTask = Task.Run(MaintenanceLoopAsync);
+    }
+
+    private void TryStartCapture()
+    {
+        lock (_gate)
+        {
+            if (_captureStarted) return;
+            try
+            {
+                if (!_platform.HasCapturePermission)
+                    throw new InvalidOperationException("当前会话没有输入监听权限或交互桌面");
+                _platform.StartCapture(HandlePhysicalInput);
+                _captureStarted = true;
+                _captureError = null;
+            }
+            catch (Exception ex) { _captureError = ex.Message; }
+        }
+    }
+
+    public void RequestPermissions()
+    {
+        _platform.RequestPermissions();
+        TryStartCapture();
+    }
+
+    private void RefreshDisplaysLocked()
+    {
+        var displays = _platform.GetDisplays();
+        if (displays.Count == 0)
+        {
+            _localMinX = _localMinY = 0;
+            _localWidth = _localHeight = 1;
+            _localScale = 1;
+        }
+        else
+        {
+            _localMinX = displays.Min(d => d.X);
+            _localMinY = displays.Min(d => d.Y);
+            _localWidth = Math.Max(1, (int)Math.Ceiling(displays.Max(d => d.X + d.Width) - _localMinX));
+            _localHeight = Math.Max(1, (int)Math.Ceiling(displays.Max(d => d.Y + d.Height) - _localMinY));
+            _localScale = Math.Max(0.1, displays[0].Scale);
+        }
+        RebuildTopologyLocked();
+    }
+
+    private void RebuildTopologyLocked()
+    {
+        var nodes = new List<ScreenNode>
+        {
+            new(_settings.DeviceId, _settings.DeviceId, 0, 0,
+                _localWidth / _localScale, _localHeight / _localScale,
+                _localWidth, _localHeight)
+        };
+        foreach (var peer in _settings.Peers)
+        {
+            var scale = Math.Max(0.1, peer.Scale);
+            nodes.Add(new ScreenNode(peer.DeviceId, peer.DeviceId, peer.X, peer.Y,
+                peer.Width / scale, peer.Height / scale, peer.Width, peer.Height));
+        }
+        _switch = new SwitchStateMachine(new ScreenTopology(nodes), _settings.DeviceId,
+            _localWidth / 2.0, _localHeight / 2.0);
+        _lastLocalX = _lastLocalY = null;
+        _platform.SetRemoteActive(false);
+    }
+
+    private DeviceHello LocalHello() => new(_settings.DeviceId, _settings.Name,
+        _localWidth, _localHeight, _localScale,
+        new DeviceCapabilities(_platform.HasCapturePermission, _platform.HasInjectPermission,
+            Pointer: true, Keyboard: true, Text: false, Touch: false),
+        _platform.PlatformId, _settings.ListenPort);
+
+    public object Status()
+    {
+        lock (_gate)
+        {
+            var active = _switch.ActiveDeviceId;
+            return new
+            {
+                deviceId = _settings.DeviceId,
+                name = _settings.Name,
+                platform = _platform.PlatformId,
+                listenPort = _settings.ListenPort,
+                lanAddresses = LocalAddresses(),
+                pairCode = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCode : null,
+                pairCodeExpires = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCodeExpires : (DateTimeOffset?)null,
+                permissions = new { capture = _platform.HasCapturePermission, inject = _platform.HasInjectPermission,
+                    captureStarted = _captureStarted, error = _captureError },
+                activeDeviceId = active,
+                local = new { width = _localWidth, height = _localHeight, scale = _localScale,
+                    layoutWidth = _localWidth / _localScale, layoutHeight = _localHeight / _localScale },
+                peers = _settings.Peers.Select(p => new
+                {
+                    deviceId = p.DeviceId, name = p.Name, host = p.Host, port = p.Port,
+                    platform = p.PlatformId, connected = _sessions.TryGetValue(p.DeviceId, out var s) && !s.IsClosed,
+                    width = p.Width, height = p.Height, scale = p.Scale,
+                    layoutWidth = p.Width / Math.Max(0.1, p.Scale),
+                    layoutHeight = p.Height / Math.Max(0.1, p.Scale), x = p.X, y = p.Y
+                }).ToArray()
+            };
+        }
+    }
+
+    private static string[] LocalAddresses() => NetworkInterface.GetAllNetworkInterfaces()
+        .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                    n.NetworkInterfaceType is not NetworkInterfaceType.Loopback)
+        .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+        .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork &&
+                    !IPAddress.IsLoopback(a.Address))
+        .Select(a => a.Address.ToString()).Distinct().ToArray();
+
+    public object GeneratePairCode()
+    {
+        lock (_gate)
+        {
+            _pairCode = PairingCode.Generate();
+            _pairCodeExpires = DateTimeOffset.UtcNow.AddMinutes(5);
+            return new { code = _pairCode, expires = _pairCodeExpires };
+        }
+    }
+
+    public async Task PairAsync(string host, string code)
+    {
+        var (hostname, port) = ParseHost(host);
+        var client = new TcpClient { NoDelay = true };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            await client.ConnectAsync(hostname, port, timeout.Token);
+            var stream = client.GetStream();
+            await WritePreludeAsync(stream, 1, _settings.DeviceId, timeout.Token);
+            var handshake = await SecureChannel.PairAsClientAsync(stream, LocalHello(), code, timeout.Token);
+            if (handshake.Remote.DeviceId == _settings.DeviceId)
+                throw new AuthenticationException("不能与本机配对");
+            lock (_gate)
+            {
+                SavePeerLocked(handshake.Remote, hostname, handshake.Remote.ListenPort, handshake.SharedSecret);
+                RegisterSessionLocked(client, handshake);
+            }
+        }
+        catch { client.Dispose(); throw; }
+    }
+
+    public async Task ConnectAsync(string deviceId)
+    {
+        PeerConfig peer;
+        lock (_gate)
+        {
+            peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == deviceId)
+                ?? throw new ArgumentException("未知设备");
+            if (_sessions.TryGetValue(deviceId, out var existing) && !existing.IsClosed) return;
+            if (!_connecting.Add(deviceId)) return;
+        }
+        try
+        {
+            var client = new TcpClient { NoDelay = true };
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try
+            {
+                await client.ConnectAsync(peer.Host, peer.Port, timeout.Token);
+                var stream = client.GetStream();
+                await WritePreludeAsync(stream, 2, _settings.DeviceId, timeout.Token);
+                var handshake = await SecureChannel.ConnectAsClientAsync(stream, LocalHello(),
+                    Convert.FromBase64String(peer.Secret), peer.DeviceId, timeout.Token);
+                lock (_gate)
+                {
+                    UpdatePeerLocked(peer, handshake.Remote);
+                    RegisterSessionLocked(client, handshake);
+                }
+            }
+            catch { client.Dispose(); throw; }
+        }
+        finally { lock (_gate) _connecting.Remove(deviceId); }
+    }
+
+    private static (string Host, int Port) ParseHost(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 255 ||
+            !Uri.TryCreate("tcp://" + raw.Trim(), UriKind.Absolute, out var uri) ||
+            uri.Host.Length == 0 || uri.AbsolutePath != "/")
+            throw new ArgumentException("请输入设备的 IP 地址或主机名，可附加 :端口");
+        int port = uri.IsDefaultPort ? 43822 : uri.Port;
+        if (port is < 1 or > 65535) throw new ArgumentException("端口无效");
+        return (uri.Host, port);
+    }
+
+    private static async Task WritePreludeAsync(Stream stream, byte mode, string deviceId, CancellationToken ct)
+    {
+        byte[] id = Encoding.UTF8.GetBytes(deviceId);
+        if (id.Length is < 1 or > 128) throw new InvalidDataException("设备 ID 无效");
+        await stream.WriteAsync(new byte[] { mode, (byte)id.Length }, ct);
+        await stream.WriteAsync(id, ct);
+        await stream.FlushAsync(ct);
+    }
+
+    private static async Task<(byte Mode, string DeviceId)> ReadPreludeAsync(Stream stream, CancellationToken ct)
+    {
+        byte[] header = new byte[2];
+        await stream.ReadExactlyAsync(header, ct);
+        if (header[0] is not (1 or 2) || header[1] is < 1 or > 128)
+            throw new InvalidDataException("连接前导无效");
+        byte[] id = new byte[header[1]];
+        await stream.ReadExactlyAsync(id, ct);
+        return (header[0], new UTF8Encoding(false, true).GetString(id));
+    }
+
+    private async Task AcceptLoopAsync()
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            TcpClient client;
+            try { client = await _listener!.AcceptTcpClientAsync(_stop.Token); }
+            catch (OperationCanceledException) { break; }
+            catch (ObjectDisposedException) { break; }
+            _ = Task.Run(() => HandleIncomingAsync(client));
+        }
+    }
+
+    private async Task HandleIncomingAsync(TcpClient client)
+    {
+        try
+        {
+            client.NoDelay = true;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var stream = client.GetStream();
+            var (mode, preludeId) = await ReadPreludeAsync(stream, timeout.Token);
+            ChannelHandshake handshake;
+            if (mode == 1)
+            {
+                string code;
+                lock (_gate)
+                    code = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCode ?? "" : "";
+                if (code.Length == 0) throw new AuthenticationException("配对窗口未开启");
+                handshake = await SecureChannel.PairAsServerAsync(stream, LocalHello(), code, timeout.Token);
+            }
+            else
+            {
+                byte[] secret;
+                lock (_gate)
+                {
+                    var peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == preludeId)
+                        ?? throw new AuthenticationException("未配对设备");
+                    secret = Convert.FromBase64String(peer.Secret);
+                }
+                handshake = await SecureChannel.ConnectAsServerAsync(stream, LocalHello(), secret, timeout.Token);
+            }
+            if (handshake.Remote.DeviceId != preludeId || preludeId == _settings.DeviceId)
+                throw new AuthenticationException("握手设备 ID 不匹配");
+            lock (_gate)
+            {
+                if (mode == 1)
+                {
+                    _pairCode = null;
+                    _pairCodeExpires = DateTimeOffset.MinValue;
+                    var host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
+                    SavePeerLocked(handshake.Remote, host, handshake.Remote.ListenPort, handshake.SharedSecret);
+                }
+                else
+                {
+                    var peer = _settings.Peers.First(p => p.DeviceId == preludeId);
+                    UpdatePeerLocked(peer, handshake.Remote);
+                }
+                RegisterSessionLocked(client, handshake);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"连接被拒绝：{ex.GetType().Name}: {ex.Message}");
+            client.Dispose();
+        }
+    }
+
+    private void SavePeerLocked(DeviceHello hello, string host, int port, byte[] secret)
+    {
+        var peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == hello.DeviceId);
+        if (peer is null)
+        {
+            peer = new PeerConfig { DeviceId = hello.DeviceId };
+            var right = Math.Max(_localWidth / _localScale,
+                _settings.Peers.Select(p => p.X + p.Width / Math.Max(0.1, p.Scale)).DefaultIfEmpty(0).Max());
+            peer.X = right;
+            peer.Y = 0;
+            _settings.Peers.Add(peer);
+        }
+        peer.Host = host;
+        peer.Port = port;
+        peer.Secret = Convert.ToBase64String(secret);
+        UpdatePeerLocked(peer, hello);
+    }
+
+    private void UpdatePeerLocked(PeerConfig peer, DeviceHello hello)
+    {
+        peer.Name = hello.Name;
+        peer.PlatformId = hello.PlatformId;
+        peer.Port = hello.ListenPort;
+        peer.Width = hello.Width;
+        peer.Height = hello.Height;
+        peer.Scale = hello.Scale;
+        _store.Save(_settings);
+        if (!_switch.IsRemote) RebuildTopologyLocked();
+    }
+
+    private void RegisterSessionLocked(TcpClient client, ChannelHandshake handshake)
+    {
+        if (_sessions.TryGetValue(handshake.Remote.DeviceId, out var prior)) prior.Close();
+        var session = new PeerSession(client, handshake, OnRemoteInput, OnSessionClosed);
+        _sessions[handshake.Remote.DeviceId] = session;
+        session.Start();
+    }
+
+    private void HandlePhysicalInput(InputEvent input)
+    {
+        lock (_gate)
+        {
+            if (input.Kind == InputKind.KeyDown) _heldKeys.Add(input.Code);
+            if (input.Kind == InputKind.KeyUp) _heldKeys.Remove(input.Code);
+            if (input.Kind == InputKind.ButtonDown) _heldButtons.Add(input.Code);
+            if (input.Kind == InputKind.ButtonUp) _heldButtons.Remove(input.Code);
+            if (input.Kind == InputKind.Move) HandleMoveLocked(input);
+            else if (_switch.IsRemote)
+            {
+                var step = _switch.Move(0, 0);
+                SendToActiveLocked(input with { X = step.PixelX, Y = step.PixelY });
+            }
+        }
+    }
+
+    private void HandleMoveLocked(InputEvent input)
+    {
+        double dx, dy;
+        if (_switch.IsRemote) { dx = input.DeltaX; dy = input.DeltaY; }
+        else
+        {
+            if (_lastLocalX is null || _lastLocalY is null)
+            {
+                _lastLocalX = input.X;
+                _lastLocalY = input.Y;
+                _switch.SetLocalPosition(input.X - _localMinX, input.Y - _localMinY);
+                return;
+            }
+            _switch.SetLocalPosition(_lastLocalX.Value - _localMinX, _lastLocalY.Value - _localMinY);
+            dx = input.X - _lastLocalX.Value;
+            dy = input.Y - _lastLocalY.Value;
+            _lastLocalX = input.X;
+            _lastLocalY = input.Y;
+        }
+        var before = _switch.ActiveDeviceId;
+        var step = _switch.Move(dx, dy);
+        if (step.Switched)
+        {
+            if (before != _settings.DeviceId) ReleaseHeldOnPeerLocked(before, input.Timestamp);
+            _platform.SetRemoteActive(step.IsRemote);
+            if (step.IsRemote) ReplayHeldOnPeerLocked(step.DeviceId, step, input.Timestamp);
+            else
+            {
+                _platform.Inject(input with { X = _localMinX + step.PixelX,
+                    Y = _localMinY + step.PixelY, DeltaX = 0, DeltaY = 0 });
+                _lastLocalX = _localMinX + step.PixelX;
+                _lastLocalY = _localMinY + step.PixelY;
+            }
+        }
+        if (step.IsRemote)
+            SendToActiveLocked(input with { X = step.PixelX, Y = step.PixelY });
+    }
+
+    private void SendToActiveLocked(InputEvent input)
+    {
+        var target = _switch.ActiveDeviceId;
+        if (!_sessions.TryGetValue(target, out var session) || session.IsClosed)
+        {
+            ReturnHomeLocked();
+            return;
+        }
+        if (input.Kind is InputKind.KeyDown or InputKind.KeyUp)
+            input = input with { Code = MapShortcutModifier(input.Code, session.Remote.PlatformId) };
+        if (!session.QueueInput(input)) ReturnHomeLocked();
+    }
+
+    private int MapShortcutModifier(int code, string targetPlatform)
+    {
+        if (_platform.PlatformId == targetPlatform) return code;
+        if (_platform.PlatformId is not ("windows" or "macos") || targetPlatform is not ("windows" or "macos")) return code;
+        return code switch { 0xE0 => 0xE3, 0xE4 => 0xE7, 0xE3 => 0xE0, 0xE7 => 0xE4, _ => code };
+    }
+
+    private void ReplayHeldOnPeerLocked(string deviceId, SwitchStep step, long timestamp)
+    {
+        if (!_sessions.TryGetValue(deviceId, out var session)) return;
+        session.QueueInput(new InputEvent(InputKind.Move, step.PixelX, step.PixelY, 0, 0, 0, timestamp));
+        foreach (var button in _heldButtons)
+            session.QueueInput(new InputEvent(InputKind.ButtonDown, step.PixelX, step.PixelY, 0, 0, button, timestamp));
+        foreach (var key in _heldKeys)
+            session.QueueInput(new InputEvent(InputKind.KeyDown, step.PixelX, step.PixelY, 0, 0,
+                MapShortcutModifier(key, session.Remote.PlatformId), timestamp));
+    }
+
+    private void ReleaseHeldOnPeerLocked(string deviceId, long timestamp)
+    {
+        if (!_sessions.TryGetValue(deviceId, out var session)) return;
+        foreach (var key in _heldKeys)
+            session.QueueInput(new InputEvent(InputKind.KeyUp, 0, 0, 0, 0,
+                MapShortcutModifier(key, session.Remote.PlatformId), timestamp));
+        foreach (var button in _heldButtons)
+            session.QueueInput(new InputEvent(InputKind.ButtonUp, 0, 0, 0, 0, button, timestamp));
+    }
+
+    private void OnRemoteInput(PeerSession session, InputEvent input)
+    {
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(session.Remote.DeviceId, out var current) || current != session)
+                return;
+            // Receiving a remote move uses our own virtual desktop origin.
+            if (input.Kind is InputKind.Move or InputKind.ButtonDown or InputKind.ButtonUp)
+                input = input with { X = _localMinX + input.X, Y = _localMinY + input.Y };
+            _platform.Inject(input);
+        }
+    }
+
+    private void OnSessionClosed(PeerSession session)
+    {
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(session.Remote.DeviceId, out var current) || current != session) return;
+            _sessions.Remove(session.Remote.DeviceId);
+            if (_switch.ActiveDeviceId == session.Remote.DeviceId) ReturnHomeLocked();
+            _platform.ReleaseAll();
+        }
+    }
+
+    private void ReturnHomeLocked()
+    {
+        if (_switch.IsRemote)
+            ReleaseHeldOnPeerLocked(_switch.ActiveDeviceId, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        _switch.ReturnHome();
+        _platform.SetRemoteActive(false);
+        _lastLocalX = _lastLocalY = null;
+    }
+
+    public void EmergencyReturn()
+    {
+        PeerSession[] sessions;
+        lock (_gate)
+        {
+            ReturnHomeLocked();
+            sessions = [.. _sessions.Values];
+        }
+        foreach (var session in sessions) session.Close();
+        _platform.ReleaseAll();
+    }
+
+    public void Disconnect(string deviceId)
+    {
+        PeerSession? session;
+        lock (_gate) _sessions.TryGetValue(deviceId, out session);
+        session?.Close();
+    }
+
+    public void UpdateLayout(string deviceId, double x, double y)
+    {
+        if (!double.IsFinite(x) || !double.IsFinite(y) || Math.Abs(x) > 100000 || Math.Abs(y) > 100000)
+            throw new ArgumentException("布局坐标无效");
+        lock (_gate)
+        {
+            var peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == deviceId)
+                ?? throw new ArgumentException("未知设备");
+            ReturnHomeLocked();
+            peer.X = x;
+            peer.Y = y;
+            _store.Save(_settings);
+            RebuildTopologyLocked();
+        }
+    }
+
+    private async Task MaintenanceLoopAsync()
+    {
+        while (!_stop.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3), _stop.Token);
+                lock (_gate)
+                {
+                    var oldWidth = _localWidth;
+                    var oldHeight = _localHeight;
+                    var oldScale = _localScale;
+                    var displays = _platform.GetDisplays();
+                    var width = displays.Count == 0 ? 1 : (int)Math.Ceiling(displays.Max(d => d.X + d.Width) - displays.Min(d => d.X));
+                    var height = displays.Count == 0 ? 1 : (int)Math.Ceiling(displays.Max(d => d.Y + d.Height) - displays.Min(d => d.Y));
+                    var scale = displays.Count == 0 ? 1 : displays[0].Scale;
+                    if (width != oldWidth || height != oldHeight || scale != oldScale)
+                    {
+                        ReturnHomeLocked();
+                        foreach (var session in _sessions.Values.ToArray()) session.Close();
+                        RefreshDisplaysLocked();
+                    }
+                }
+                TryStartCapture();
+                PeerConfig[] reconnect;
+                lock (_gate)
+                    reconnect = _settings.Peers.Where(p => string.CompareOrdinal(_settings.DeviceId, p.DeviceId) < 0 &&
+                        !_sessions.ContainsKey(p.DeviceId) && !_connecting.Contains(p.DeviceId)).ToArray();
+                foreach (var peer in reconnect)
+                {
+                    try { await ConnectAsync(peer.DeviceId); }
+                    catch { /* Retry at the next interval; never log input content. */ }
+                }
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { Console.Error.WriteLine($"维护循环：{ex.GetType().Name}: {ex.Message}"); }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _stop.Cancel();
+        _listener?.Stop();
+        EmergencyReturn();
+        if (_acceptTask is not null) await _acceptTask;
+        if (_maintenanceTask is not null) await _maintenanceTask;
+        if (_captureStarted) _platform.StopCapture();
+        _platform.ReleaseAll();
+        if (_platform is IDisposable disposable) disposable.Dispose();
+        _stop.Dispose();
+    }
+}

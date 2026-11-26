@@ -33,6 +33,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     private int _emergencyModifiers;
     private int _disposed;
     private int _anchorX, _anchorY, _lastX, _lastY;
+    private int _warpPending;
     private readonly long _unixBase = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     private readonly long _monotonicBase = Stopwatch.GetTimestamp();
 
@@ -128,9 +129,13 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         if (old == (value ? 1 : 0)) return;
         if (value)
         {
-            if (GetPhysicalCursorPos(out var point)) { _anchorX = point.X; _anchorY = point.Y; }
-            else { _anchorX = _lastX; _anchorY = _lastY; }
+            _anchorX = GetSystemMetrics(SmXVirtual) + GetSystemMetrics(SmCxVirtual) / 2;
+            _anchorY = GetSystemMetrics(SmYVirtual) + GetSystemMetrics(SmCyVirtual) / 2;
+            Volatile.Write(ref _warpPending, 1);
+            if (!SetPhysicalCursorPos(_anchorX, _anchorY))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Cannot anchor local cursor");
         }
+        else Volatile.Write(ref _warpPending, 0);
         // Balance physical presses in the local desktop while their up/down events are suppressed.
         lock (_pressedLock)
         {
@@ -145,6 +150,12 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
         var data = Marshal.PtrToStructure<MsllHookStruct>(lParam);
         if ((data.Flags & LlmfhInjected) != 0) return CallNextHookEx(_mouseHook, code, wParam, lParam);
         var message = wParam.ToInt32();
+        if (message == WmMouseMove && Volatile.Read(ref _warpPending) != 0)
+        {
+            Volatile.Write(ref _warpPending, 0);
+            if (data.Point.X == _anchorX && data.Point.Y == _anchorY)
+                return new IntPtr(1);
+        }
         if (message is WmLButtonDown or WmLButtonUp or WmRButtonDown or WmRButtonUp or
             WmMButtonDown or WmMButtonUp or WmXButtonDown or WmXButtonUp)
         {
@@ -406,6 +417,7 @@ public sealed class WindowsInputAdapter : IInputPlatform, IDisposable
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, Input[] input, int size);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] private static extern bool GetPhysicalCursorPos(out Point point);
+    [DllImport("user32.dll", SetLastError = true)] private static extern bool SetPhysicalCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr rect, MonitorEnumProc callback, IntPtr data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
