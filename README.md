@@ -17,7 +17,7 @@ dotnet publish ShareCon.App/ShareCon.App.csproj -c Release -r win-x64 --self-con
 
 也可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1` 构建。首次运行会在浏览器打开 `http://127.0.0.1:43821`。输入通信使用 TCP 43822，设备发现使用 UDP 43823；Windows 防火墙应允许该程序在**专用网络**接受这两个端口的连接。请从已登录的交互桌面运行，不要作为 Windows 服务运行。高权限窗口、UAC 安全桌面及锁屏界面不受支持。
 
-更新 Windows 端时先退出旧进程，再复制完整发布目录并启动新 EXE；只替换 EXE 会留下旧的程序集和管理页。本轮旧进程占用了默认 `artifacts/win-x64`，因此已将新版发布到 `artifacts/win-x64-mac-edge`。退出旧进程后可直接运行该目录，或重新执行构建脚本覆盖默认目录。
+更新 Windows 端时先退出旧进程，再复制整个 `artifacts/win-x64` 目录并启动新 EXE；只替换 EXE 会留下旧的程序集和管理页。本轮标准目录已在旧进程退出后重新发布并完成启动检查。
 
 ## macOS 构建与运行
 
