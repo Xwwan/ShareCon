@@ -1,0 +1,24 @@
+name: Build release candidate
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - shell: pwsh
+        run: ./packaging/release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sharecon-v0.1.0-beta.1-unsigned
+          path: |
+            artifacts/ShareCon-0.1.0-beta.1-win-x64-setup.exe
+            artifacts/ShareCon-macOS-Intel-x64.dmg
+            artifacts/ShareCon-macOS-AppleSilicon-arm64.dmg
+            artifacts/SHA256SUMS.txt

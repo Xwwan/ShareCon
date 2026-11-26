@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet run --project ShareCon.Core.Tests -c Release
+      - run: dotnet run --project ShareCon.Platform.Mac.Tests -c Release
+      - run: dotnet run --project ShareCon.App.Tests -c Release
+      - shell: pwsh
+        run: ./packaging/windows/build-setup.ps1
+      - shell: pwsh
+        run: ./packaging/windows/test-setup.ps1

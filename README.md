@@ -1,5 +1,9 @@
 # ShareCon
 
+[English guide](README.en.md) · [v0.1.0-beta.1 预发布说明](docs/release-notes-v0.1.0-beta.1.md) · [MIT 许可证](LICENSE)
+
+**当前版本是 beta。Mac 输入捕获与注入尚未经过 Mac 实机验收。** 发布附件应包括 Windows 安装程序、Intel 与 Apple Silicon 两份 DMG 及 SHA-256 校验文件；Mac DMG 未使用开发者证书签名，也未公证。
+
 ShareCon 让接在任意一台 Windows 11 或 macOS 设备上的键鼠控制同一局域网内的其他设备。每台设备仍显示自己的桌面。配对并设置相邻屏幕后，鼠标越过边缘时，指针和键盘输入转到目标设备；同一套键鼠越过反向边缘时返回本机原先的边缘附近。没有固定主控或从属设备：两端都能用各自的物理键鼠发起控制。单台设备可连接多台已配对设备；六设备（两台 macOS、四台 Windows）的模拟集成测试已覆盖逐台切换。
 
 首版包括鼠标移动、五键点击、拖拽、横纵滚轮、常见键盘按键与 Ctrl/Command 快捷键转换、不同分辨率与缩放映射、断线重连、按键释放、紧急切回，以及浏览器中的局域网发现、配对、布局、权限和状态界面。文本输入法合成和触摸能力在协议中声明为 **不支持**。
@@ -17,7 +21,7 @@ dotnet publish ShareCon.App/ShareCon.App.csproj -c Release -r win-x64 --self-con
 
 也可运行 `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1` 构建。首次运行会在浏览器打开 `http://127.0.0.1:43821`。输入通信使用 TCP 43822，设备发现使用 UDP 43823；Windows 防火墙应允许该程序在**专用网络**接受这两个端口的连接。请从已登录的交互桌面运行，不要作为 Windows 服务运行。高权限窗口、UAC 安全桌面及锁屏界面不受支持。
 
-更新 Windows 端时先退出旧进程，再复制整个 `artifacts/win-x64` 目录并启动新 EXE；只替换 EXE 会留下旧的程序集和管理页。本轮标准目录已重新发布并通过 HTTP 关闭烟测。
+Windows 安装包运行 `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-setup.ps1`，得到 `artifacts/ShareCon-0.1.0-beta.1-win-x64-setup.exe`。它安装到当前用户的 `%LOCALAPPDATA%\Programs\ShareCon`，创建开始菜单入口和卸载项；升级和卸载保留 `%APPDATA%\ShareCon` 用户配置。安装器和应用均需 .NET 10 ASP.NET Core Runtime 或 SDK。升级前先从管理页关闭旧进程。源码目录运行时，仍需复制整个发布目录，不能只替换 EXE。
 
 ## macOS 构建与运行
 
