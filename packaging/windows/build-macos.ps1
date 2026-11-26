@@ -10,6 +10,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $artifactsRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'artifacts'))
 $project = Join-Path $repoRoot 'ShareCon.App/ShareCon.App.csproj'
 $plist = Join-Path $repoRoot 'packaging/macos/Info.plist'
+$entitlements = Join-Path $repoRoot 'packaging/macos/ShareCon.entitlements'
 $rids = if ($Rid -eq 'both') { @('osx-x64', 'osx-arm64') } else { @($Rid) }
 
 foreach ($targetRid in $rids) {
@@ -34,6 +35,7 @@ foreach ($targetRid in $rids) {
     New-Item -ItemType Directory -Path $macosDir -Force | Out-Null
     Get-ChildItem -LiteralPath $publishDir -Force | Copy-Item -Destination $macosDir -Recurse -Force
     Copy-Item -LiteralPath $plist -Destination (Join-Path $contents 'Info.plist')
+    Copy-Item -LiteralPath $entitlements -Destination (Join-Path $contents 'ShareCon.entitlements')
 
     $label = if ($targetRid -eq 'osx-x64') { 'Intel-x64' } else { 'AppleSilicon-arm64' }
     $zip = Join-Path $artifactsRoot "ShareCon-macOS-$label.zip"

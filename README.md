@@ -26,23 +26,25 @@ dotnet publish ShareCon.App/ShareCon.App.csproj -c Release -r osx-arm64 --self-c
 ./artifacts/osx-arm64/ShareCon.App
 ```
 
-Intel Mac 把 RID 改成 `osx-x64`。`bash packaging/macos/build.sh` 可制作一个固定路径的本地 `.app` 包，并用本机临时签名。首次启动后，在“系统设置 → 隐私与安全性 → 输入监控”和“辅助功能”中允许实际运行的 ShareCon 程序；授权后可能需要重启。管理页有权限检查与引导。换路径、重新签名或重新打包可能需要重新授权。对外分发需要开发者签名和公证；本仓库不包含签名密钥。
+Intel Mac 把 RID 改成 `osx-x64`。`bash packaging/macos/build.sh` 可在 Mac 本机签名 `.app` 并用 `hdiutil` 生成、校验 DMG。首次启动后，在“系统设置 → 隐私与安全性 → 输入监控”和“辅助功能”中允许实际运行的 ShareCon 程序；授权后可能需要重启。管理页有权限检查与引导。换路径、重新签名或重新打包可能需要重新授权。对外分发需要开发者签名和公证；本仓库不包含签名密钥。
 
-也可以在 Windows 上构建两种 Mac 架构的完整包，无需在目标 Mac 安装 .NET：
+也可以在 Windows 上构建两种 Mac 架构的自包含 DMG，无需在目标 Mac 安装 .NET：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-macos.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build-dmg.ps1
 ```
 
-产物位于 `artifacts/ShareCon-macOS-Intel-x64.zip` 和 `artifacts/ShareCon-macOS-AppleSilicon-arm64.zip`。在对应架构的 Mac 上解压后，在终端进入解压目录运行：
+产物位于 `artifacts/ShareCon-macOS-Intel-x64.dmg` 和 `artifacts/ShareCon-macOS-AppleSilicon-arm64.dmg`。Windows 构建的 `.app` 尚未签名；在对应架构的 Mac 上挂载 DMG，将 `ShareCon.app` 复制到用户的“应用程序”文件夹后，在终端运行：
 
 ```bash
-chmod +x ShareCon.app/Contents/MacOS/ShareCon.App
-codesign --force --deep --sign - ShareCon.app
-./ShareCon.app/Contents/MacOS/ShareCon.App
+mkdir -p ~/Applications
+ditto /Volumes/ShareCon/ShareCon.app ~/Applications/ShareCon.app
+codesign --force --deep --sign - --entitlements ~/Applications/ShareCon.app/Contents/ShareCon.entitlements ~/Applications/ShareCon.app
+codesign --verify --deep --strict ~/Applications/ShareCon.app
+~/Applications/ShareCon.app/Contents/MacOS/ShareCon.App
 ```
 
-这里生成的是未经 Mac 实机运行验证的本地包。Mac 上的签名、权限授权与实际输入验收仍须在 Mac 本机完成；对外分发还需开发者签名和公证。
+首次启动若被 macOS 拦截，在尝试打开后到“系统设置 → 隐私与安全性”选择“仍要打开”；仅在确认文件来自自己构建的产物时操作，详见 [Apple 的说明](https://support.apple.com/en-us/102445)。本机临时签名不等于开发者签名或公证。这里生成的是未经 Mac 实机运行验证的本地 DMG；ZIP 备份仍由 `build-macos.ps1` 同时生成。Mac 上的签名、权限授权与实际输入验收仍须在 Mac 本机完成；对外分发还需开发者签名和公证。Windows 上的 DMG 生成器使用固定版本的 [纯 Go HFS+/UDIF 库](https://pkg.go.dev/github.com/leaanthony/dmg)，并为 Mac 启动文件明确写入可执行权限。首次构建需要联网下载对应架构的 .NET 运行时包；未安装 Go 1.24 或更新版本时脚本会下载校验过的 Go 工具链。
 
 ## 配对和使用
 
