@@ -43,8 +43,8 @@ try
     storeB.Save(settingsB);
     var platformA = new FakePlatform("windows");
     var platformB = new FakePlatform("macos");
-    await using var serviceA = new ShareConService(platformA, storeA);
-    await using var serviceB = new ShareConService(platformB, storeB);
+    await using var serviceA = new ShareConService(platformA, storeA, enableDiscovery: false);
+    await using var serviceB = new ShareConService(platformB, storeB, enableDiscovery: false);
     serviceA.Start();
     serviceB.Start();
     string code = JsonSerializer.SerializeToElement(serviceB.GeneratePairCode()).GetProperty("code").GetString()!;
@@ -84,6 +84,7 @@ try
     platformA.TriggerEmergency();
     await Until(() => !platformA.RemoteActive && !IsConnected(serviceA, settingsB.DeviceId), "emergency return");
     Console.WriteLine("PASS: two-service pairing, advertised port, edge switch, click, drag, wheel, Ctrl-to-Command shortcut, held-input release, disconnect, reconnect, emergency return");
+    await TestSixDevices(root);
 }
 finally
 {
@@ -104,6 +105,85 @@ static int ReadPeerPort(ShareConService service, string id)
     foreach (var peer in status.GetProperty("peers").EnumerateArray())
         if (peer.GetProperty("deviceId").GetString() == id) return peer.GetProperty("port").GetInt32();
     return -1;
+}
+
+static string ActiveId(ShareConService service) =>
+    JsonSerializer.SerializeToElement(service.Status()).GetProperty("activeDeviceId").GetString()!;
+
+static async Task TestSixDevices(string root)
+{
+    var services = new List<ShareConService>();
+    var platforms = new List<FakePlatform>();
+    var ids = Enumerable.Range(1, 6).Select(n => n.ToString("x32")).ToArray();
+    var usedPorts = new HashSet<int>();
+    var ports = new int[6];
+    try
+    {
+        for (int i = 0; i < 6; i++)
+        {
+            int port;
+            do port = FreePort(); while (!usedPorts.Add(port));
+            ports[i] = port;
+            var store = new SettingsStore(Path.Combine(root, "six-" + i));
+            store.Save(new AppSettings { DeviceId = ids[i], Name = "six-" + i, ListenPort = port });
+            var platform = new FakePlatform(i is 1 or 2 ? "macos" : "windows");
+            var service = new ShareConService(platform, store, enableDiscovery: false);
+            platforms.Add(platform);
+            services.Add(service);
+            service.Start();
+        }
+
+        for (int i = 1; i < 6; i++)
+        {
+            string code = JsonSerializer.SerializeToElement(services[i].GeneratePairCode())
+                .GetProperty("code").GetString()!;
+            await services[0].PairAsync($"127.0.0.1:{ports[i]}", code);
+            int target = i;
+            await Until(() => IsConnected(services[0], ids[target]) &&
+                IsConnected(services[target], ids[0]), "six-device pairing " + i);
+            services[0].UpdateLayout(ids[i], i * 1000, 0);
+        }
+
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        platforms[0].Emit(new(InputKind.Move, 995, 400, 0, 0, 0, now));
+        platforms[0].Emit(new(InputKind.Move, 1005, 400, 10, 0, 0, now));
+        await Until(() => ActiveId(services[0]) == ids[1] &&
+            platforms[1].Received.Any(x => x.Kind == InputKind.Move), "first of five peers");
+        platforms[0].Emit(new(InputKind.Wheel, 0, 0, 0, 1, 0, now));
+        await Until(() => platforms[1].Received.Any(x => x.Kind == InputKind.Wheel && x.DeltaY == 1),
+            "wheel routed to first peer");
+        for (int i = 2; i < 6; i++)
+        {
+            platforms[0].Emit(new(InputKind.Move, 0, 0, 1000, 0, 0, now));
+            int target = i;
+            await Until(() => ActiveId(services[0]) == ids[target] &&
+                platforms[target].Received.Any(x => x.Kind == InputKind.Move), "cross to peer " + i);
+            platforms[0].Emit(new(InputKind.Wheel, 0, 0, 0, i, 0, now));
+            await Until(() => platforms[target].Received.Any(x => x.Kind == InputKind.Wheel && x.DeltaY == target),
+                "wheel routed to peer " + i);
+        }
+        for (int i = 4; i >= 0; i--)
+        {
+            platforms[0].Emit(new(InputKind.Move, 0, 0, -1000, 0, 0, now));
+            int target = i;
+            await Until(() => ActiveId(services[0]) == ids[target], "return through peer " + i);
+        }
+        Check(!platforms[0].RemoteActive, "six-device return to local input");
+        for (int i = 1; i < 6; i++)
+        {
+            for (int j = 1; j < 6; j++)
+            {
+                if (i == j) continue;
+                Check(!platforms[j].Received.Any(x => x.Kind == InputKind.Wheel && x.DeltaY == i),
+                    "wheel was delivered to a nonactive peer");
+            }
+        }
+        Console.WriteLine("PASS: six services (two macOS, four Windows), five authenticated sessions and adjacent-device switching in both directions");
+    }
+    finally
+    {
+        foreach (var service in services) await service.DisposeAsync();
+    }
 }
 
 sealed class FakePlatform(string id) : IInputPlatform

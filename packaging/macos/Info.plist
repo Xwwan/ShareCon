@@ -12,4 +12,6 @@
   <key>LSUIElement</key><true/>
   <key>NSInputMonitoringUsageDescription</key>
   <string>ShareCon needs to observe your keyboard and mouse to control your paired devices.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>ShareCon discovers nearby devices and connects to devices you choose to pair on your local network.</string>
 </dict></plist>

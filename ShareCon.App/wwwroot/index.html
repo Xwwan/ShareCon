@@ -48,7 +48,7 @@
     .quiet:hover { background: #f0f5ff; }
     .layout-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
     .layout-viewport { margin: 0 20px; height: 394px; overflow: auto; border: 1px solid #dce5ef; border-radius: 12px; background: #edf2f8; scrollbar-color: #b5c6db transparent; }
-    .layout-canvas { position: relative; width: 2800px; height: 1050px; background-image: linear-gradient(#d5e0ed 1px, transparent 1px), linear-gradient(90deg, #d5e0ed 1px, transparent 1px); background-size: 24px 24px; }
+    .layout-canvas { position: relative; min-width: 100%; min-height: 100%; background-image: linear-gradient(#d5e0ed 1px, transparent 1px), linear-gradient(90deg, #d5e0ed 1px, transparent 1px); background-size: 24px 24px; }
     .screen { position: absolute; display: flex; flex-direction: column; justify-content: space-between; padding: 14px; border-radius: 12px; box-shadow: 0 8px 20px #20406020, inset 0 0 0 1px #ffffff44; overflow: hidden; user-select: none; touch-action: none; }
     .screen.local { background: linear-gradient(135deg, #1c3556, #294f79); color: white; cursor: default; }
     .screen.peer { background: linear-gradient(135deg, #e5f4f6, #cce9ed); color: #16465a; border: 1px solid #8bc9d1; cursor: grab; }
@@ -119,10 +119,14 @@
         <section class="panel" aria-labelledby="layout-title">
           <div class="panel-head"><div><h3 id="layout-title">屏幕布局</h3><p>拖动已配对的设备，使相邻屏幕边缘贴合</p></div><div class="layout-actions"><button id="save-layout" class="primary" type="button" disabled>保存布局</button></div></div>
           <div id="layout-viewport" class="layout-viewport" aria-label="屏幕布局编辑区域"><div id="layout-canvas" class="layout-canvas"></div></div>
-          <div class="layout-foot"><strong>操作提示：</strong>深色卡片是本机。拖动浅色卡片后保存；布局坐标按各设备的缩放比例换算，键鼠切换仅在屏幕边缘相接时发生。</div>
+          <div class="layout-foot"><strong>操作提示：</strong>深色卡片是本机。拖动浅色卡片后保存；布局会随设备位置扩展，可用滚动条查看远处设备。键鼠切换仅在屏幕边缘相接时发生。</div>
+        </section>
+        <section class="panel" aria-labelledby="discovery-title">
+          <div class="panel-head"><div><h3 id="discovery-title">局域网设备</h3><p>发现结果尚未验证身份，输入对方配对码后才能连接</p></div><span id="discovery-badge" class="badge">搜索中</span></div>
+          <div id="discovery-list" class="panel-body peer-list"><div class="empty-state">正在搜索设备…</div></div>
         </section>
         <section class="panel" aria-labelledby="paired-title">
-          <div class="panel-head"><div><h3 id="paired-title">已配对设备</h3><p>连接后可从屏幕边缘切换控制</p></div></div>
+          <div class="panel-head"><div><h3 id="paired-title">已配对设备</h3><p>连接后可从屏幕边缘切换控制；暂时断开后会自动重连</p></div></div>
           <div id="peer-list" class="panel-body peer-list"><div class="empty-state">正在读取设备…</div></div>
         </section>
       </div>
@@ -166,9 +170,10 @@
       const token = document.querySelector('meta[name="sharecon-token"]').content;
       const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(location.hostname);
       const SCALE = 0.15;
-      const ORIGIN_X = 1000;
-      const ORIGIN_Y = 440;
-      const state = { status: null, positions: new Map(), dirty: new Set(), dragging: null, working: false, refreshing: false, firstLayout: true, toastTimer: 0 };
+      const CANVAS_MARGIN = 360;
+      const state = { status: null, discovered: [], discoveryLoaded: false, discoveryError: null,
+        positions: new Map(), dirty: new Set(), dragging: null, working: false, refreshing: false,
+        firstLayout: true, originX: CANVAS_MARGIN, originY: CANVAS_MARGIN, originReady: false, toastTimer: 0 };
 
       function toast(message, error = false) {
         const node = $("toast");
@@ -214,7 +219,7 @@
       function badge(id, label, type = "") {
         const node = $(id); node.textContent = label; node.className = `badge ${type}`.trim();
       }
-      function peerName(peer) { return String(peer.name || peer.deviceId || "未命名设备"); }
+      function peerName(peer) { return String(peer.name || peer.deviceId || peer.id || "未命名设备"); }
       function platformName(value) {
         const lower = String(value || "").toLowerCase();
         if (lower.includes("win")) return "Windows";
@@ -263,6 +268,7 @@
             : "请在交互登录桌面运行 ShareCon。Windows 安全桌面、UAC 提权窗口及更高完整性级别窗口可能无法接收输入。") ;
         renderPairCode();
         renderPeers();
+        renderDiscovery();
         renderLayout();
       }
 
@@ -285,7 +291,7 @@
         const peers = Array.isArray(state.status?.peers) ? state.status.peers : [];
         if (!peers.length) {
           const empty = document.createElement("div"); empty.className = "empty-state";
-          empty.textContent = "还没有已配对设备。两台设备分别启动 ShareCon 后，输入对方地址和配对码。";
+          empty.textContent = "还没有已配对设备。在另一台设备上启动 ShareCon 后，从局域网列表选择，或输入对方地址和配对码。";
           list.append(empty); return;
         }
         for (const peer of peers) {
@@ -299,9 +305,58 @@
           const status = document.createElement("span"); status.className = `badge ${peer.connected ? "good" : ""}`; status.textContent = peer.connected ? "已连接" : "未连接";
           const button = document.createElement("button"); button.type = "button";
           button.className = peer.connected ? "secondary" : "primary";
-          button.textContent = peer.connected ? "断开" : "连接";
+          button.textContent = peer.connected ? "暂时断开" : "连接";
+          if (peer.connected) button.title = "已配对设备会自动重连";
           button.disabled = state.working;
           button.addEventListener("click", () => perform(peer.connected ? "/api/disconnect" : "/api/connect", { deviceId: peer.deviceId }, peer.connected ? "设备已断开" : "正在连接设备"));
+          actions.append(status, button); item.append(details, actions); list.append(item);
+        }
+      }
+
+      function renderDiscovery() {
+        const list = $("discovery-list");
+        list.replaceChildren();
+        const error = state.status?.discoveryError || state.discoveryError;
+        if (error) {
+          badge("discovery-badge", "发现不可用", "warn");
+          const empty = document.createElement("div"); empty.className = "empty-state";
+          empty.textContent = `自动发现暂不可用：${error}。请检查 UDP 43823 是否被防火墙阻止；也可在右侧手动输入设备地址和配对码。`;
+          list.append(empty); return;
+        }
+        const devices = state.discovered.filter((device) => device && device.id && device.address && Number(device.port) > 0);
+        badge("discovery-badge", state.discoveryLoaded ? `${devices.length} 台已发现` : "搜索中", devices.length ? "good" : "");
+        if (!devices.length) {
+          const empty = document.createElement("div"); empty.className = "empty-state";
+          empty.textContent = "尚未发现设备。请确认其他设备已启动 ShareCon、处于同一局域网，且 UDP 43823 未被防火墙阻止；也可以手动输入地址配对。";
+          list.append(empty); return;
+        }
+        devices.sort((a, b) => Number(b.connected) - Number(a.connected) || Number(b.paired) - Number(a.paired) || peerName(a).localeCompare(peerName(b), "zh-CN"));
+        for (const device of devices) {
+          const item = document.createElement("div"); item.className = "peer-item";
+          const details = document.createElement("div");
+          const name = document.createElement("div"); name.className = "peer-name"; name.textContent = peerName(device);
+          const meta = document.createElement("div"); meta.className = "peer-meta";
+          const address = String(device.address);
+          const host = `${address.includes(":") && !address.startsWith("[") ? `[${address}]` : address}:${device.port}`;
+          meta.textContent = `${platformName(device.platform)} · ${host}`;
+          details.append(name, meta);
+          const actions = document.createElement("div"); actions.className = "peer-actions";
+          const status = document.createElement("span"); status.className = `badge ${device.connected ? "good" : ""}`;
+          status.textContent = device.connected ? "已连接" : device.paired ? "已配对" : "待验证";
+          const button = document.createElement("button"); button.type = "button";
+          button.className = device.paired ? "secondary" : "primary";
+          button.textContent = device.connected ? "已连接" : device.paired ? "连接" : "配对";
+          button.disabled = state.working || Boolean(device.connected);
+          if (device.paired) {
+            button.addEventListener("click", () => perform("/api/connect", { deviceId: device.id }, "正在连接设备"));
+          } else {
+            button.addEventListener("click", () => {
+              $("peer-host").value = host;
+              $("peer-code").focus();
+              $("pair-form").scrollIntoView({ behavior: "smooth", block: "center" });
+              toast("请在目标设备上生成配对码，并在这里输入后开始配对");
+            });
+          }
           actions.append(status, button); item.append(details, actions); list.append(item);
         }
       }
@@ -312,11 +367,41 @@
         state.positions.set(peer.deviceId, position); return position;
       }
 
+      function updateCanvasGeometry() {
+        const canvas = $("layout-canvas");
+        const viewport = $("layout-viewport");
+        let minX = 0, minY = 0;
+        let maxX = localLayoutSize().width, maxY = localLayoutSize().height;
+        for (const peer of Array.isArray(state.status?.peers) ? state.status.peers : []) {
+          const pos = positionOf(peer), size = layoutSize(peer);
+          minX = Math.min(minX, pos.x); minY = Math.min(minY, pos.y);
+          maxX = Math.max(maxX, pos.x + size.width); maxY = Math.max(maxY, pos.y + size.height);
+        }
+        const originX = CANVAS_MARGIN - minX * SCALE;
+        const originY = CANVAS_MARGIN - minY * SCALE;
+        const scrollX = viewport.scrollLeft + originX - state.originX;
+        const scrollY = viewport.scrollTop + originY - state.originY;
+        canvas.style.width = `${Math.max(viewport.clientWidth, (maxX - minX) * SCALE + CANVAS_MARGIN * 2)}px`;
+        canvas.style.height = `${Math.max(viewport.clientHeight, (maxY - minY) * SCALE + CANVAS_MARGIN * 2)}px`;
+        state.originX = originX; state.originY = originY;
+        for (const card of canvas.children) {
+          const pos = card.dataset.deviceId ? state.positions.get(card.dataset.deviceId) : { x: 0, y: 0 };
+          if (!pos) continue;
+          card.style.left = `${originX + pos.x * SCALE}px`;
+          card.style.top = `${originY + pos.y * SCALE}px`;
+        }
+        if (state.originReady && !state.firstLayout) {
+          viewport.scrollLeft = Math.max(0, scrollX);
+          viewport.scrollTop = Math.max(0, scrollY);
+        }
+        state.originReady = true;
+      }
+
       function makeScreen(name, detail, size, x, y, type, peer) {
         const card = document.createElement("div");
         card.className = `screen ${type}${peer && !peer.connected ? " offline" : ""}`;
-        card.style.left = `${ORIGIN_X + x * SCALE}px`;
-        card.style.top = `${ORIGIN_Y + y * SCALE}px`;
+        card.style.left = `${state.originX + x * SCALE}px`;
+        card.style.top = `${state.originY + y * SCALE}px`;
         card.style.width = `${Math.max(2, size.width * SCALE)}px`;
         card.style.height = `${Math.max(2, size.height * SCALE)}px`;
         card.tabIndex = peer ? 0 : -1;
@@ -340,7 +425,7 @@
             else if (event.key === "ArrowUp") y -= step;
             else if (event.key === "ArrowDown") y += step;
             else return;
-            event.preventDefault(); setPosition(peer.deviceId, x, y, card);
+            event.preventDefault(); setPosition(peer.deviceId, x, y);
           });
         }
         return card;
@@ -351,6 +436,7 @@
         const canvas = $("layout-canvas");
         const focusedId = document.activeElement?.dataset?.deviceId;
         canvas.replaceChildren();
+        updateCanvasGeometry();
         const homePixels = localSize();
         const home = localLayoutSize();
         canvas.append(makeScreen(state.status?.name || "本机", `${homePixels.width} × ${homePixels.height}`, home, 0, 0, "local", null));
@@ -368,16 +454,15 @@
         if (state.firstLayout) {
           state.firstLayout = false;
           const viewport = $("layout-viewport");
-          viewport.scrollLeft = ORIGIN_X - viewport.clientWidth / 3;
-          viewport.scrollTop = ORIGIN_Y - viewport.clientHeight / 3;
+          viewport.scrollLeft = state.originX - viewport.clientWidth / 3;
+          viewport.scrollTop = state.originY - viewport.clientHeight / 3;
         }
       }
 
-      function setPosition(deviceId, x, y, card) {
-        const next = { x: Math.round(Math.max(-10000, Math.min(10000, x))), y: Math.round(Math.max(-10000, Math.min(10000, y))) };
+      function setPosition(deviceId, x, y) {
+        const next = { x: Math.round(Math.max(-100000, Math.min(100000, x))), y: Math.round(Math.max(-100000, Math.min(100000, y))) };
         state.positions.set(deviceId, next); state.dirty.add(deviceId);
-        card.style.left = `${ORIGIN_X + next.x * SCALE}px`;
-        card.style.top = `${ORIGIN_Y + next.y * SCALE}px`;
+        updateCanvasGeometry();
         $("save-layout").disabled = false;
       }
 
@@ -425,7 +510,7 @@
         const rawX = drag.x + (event.clientX - drag.startX) / SCALE;
         const rawY = drag.y + (event.clientY - drag.startY) / SCALE;
         const next = snap(peer, rawX, rawY);
-        setPosition(drag.id, next.x, next.y, drag.card);
+        setPosition(drag.id, next.x, next.y);
       }
 
       function endDrag(event) {
@@ -456,7 +541,16 @@
         if (state.refreshing) return;
         state.refreshing = true;
         try {
-          const status = await request("/api/status");
+          const [statusResult, discoveryResult] = await Promise.allSettled([request("/api/status"), request("/api/discovery")]);
+          if (discoveryResult.status === "fulfilled" && Array.isArray(discoveryResult.value)) {
+            state.discovered = discoveryResult.value;
+            state.discoveryLoaded = true;
+            state.discoveryError = null;
+          } else {
+            state.discoveryError = "自动发现不可用";
+          }
+          if (statusResult.status === "rejected") throw statusResult.reason;
+          const status = statusResult.value;
           if (!status || typeof status !== "object") throw new Error("状态响应格式不正确");
           state.status = status;
           for (const peer of Array.isArray(status.peers) ? status.peers : []) {
@@ -466,6 +560,7 @@
         } catch (error) {
           badge("connection-badge", "服务不可用", "warn");
           text("active-pill", "无法连接本机服务");
+          renderDiscovery();
           if (!state.status) toast(error.message || "无法获取状态", true);
         }
         finally { state.refreshing = false; }

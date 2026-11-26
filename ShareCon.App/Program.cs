@@ -64,6 +64,7 @@ public static class Program
             await context.Response.WriteAsync(html.Replace("__CSRF_TOKEN__", token, StringComparison.Ordinal));
         });
         app.MapGet("/api/status", () => Results.Json(service.Status()));
+        app.MapGet("/api/discovery", () => Results.Json(service.DiscoveredDevices()));
         app.MapPost("/api/pair-code", () => Results.Json(service.GeneratePairCode()));
         app.MapPost("/api/pair", async (PairRequest request) =>
         {
@@ -98,6 +99,7 @@ public static class Program
 
         Console.WriteLine($"ShareCon 管理界面：{address}");
         Console.WriteLine($"输入通信端口：{service.ListenPort}/TCP");
+        Console.WriteLine($"局域网发现端口：{LanDiscovery.DefaultPort}/UDP");
         if (!noBrowser)
         {
             try { Process.Start(new ProcessStartInfo(address) { UseShellExecute = true }); }

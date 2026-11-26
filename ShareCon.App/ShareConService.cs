@@ -13,6 +13,7 @@ public sealed class ShareConService : IAsyncDisposable
     private readonly SettingsStore _store;
     private readonly AppSettings _settings;
     private readonly IInputPlatform _platform;
+    private readonly bool _enableDiscovery;
     private readonly Dictionary<string, PeerSession> _sessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _connecting = new(StringComparer.Ordinal);
     private readonly HashSet<int> _heldKeys = [];
@@ -20,6 +21,8 @@ public sealed class ShareConService : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _handshakeSlots = new(8, 8);
     private TcpListener? _listener;
+    private LanDiscovery? _discovery;
+    private string? _discoveryError;
     private Task? _acceptTask, _maintenanceTask;
     private SwitchStateMachine _switch = null!;
     private double _localMinX, _localMinY;
@@ -31,10 +34,11 @@ public sealed class ShareConService : IAsyncDisposable
     private bool _captureStarted;
     private string? _captureError;
 
-    public ShareConService(IInputPlatform platform, SettingsStore store)
+    public ShareConService(IInputPlatform platform, SettingsStore store, bool enableDiscovery = true)
     {
         _platform = platform;
         _store = store;
+        _enableDiscovery = enableDiscovery;
         _settings = store.Load();
         RefreshDisplaysLocked();
         _platform.EmergencyRequested += () => _ = Task.Run(EmergencyReturn);
@@ -50,6 +54,15 @@ public sealed class ShareConService : IAsyncDisposable
         _listener.Start();
         _acceptTask = Task.Run(AcceptLoopAsync);
         _maintenanceTask = Task.Run(MaintenanceLoopAsync);
+        if (_enableDiscovery)
+        {
+            try
+            {
+                _discovery = new LanDiscovery(LocalHello());
+                _discovery.Start();
+            }
+            catch (Exception ex) { _discoveryError = ex.Message; }
+        }
     }
 
     private void TryStartCapture()
@@ -132,6 +145,7 @@ public sealed class ShareConService : IAsyncDisposable
                 name = _settings.Name,
                 platform = _platform.PlatformId,
                 listenPort = _settings.ListenPort,
+                discoveryError = _discoveryError,
                 lanAddresses = LocalAddresses(),
                 pairCode = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCode : null,
                 pairCodeExpires = _pairCodeExpires > DateTimeOffset.UtcNow ? _pairCodeExpires : (DateTimeOffset?)null,
@@ -149,6 +163,26 @@ public sealed class ShareConService : IAsyncDisposable
                     layoutHeight = p.Height / Math.Max(0.1, p.Scale), x = p.X, y = p.Y
                 }).ToArray()
             };
+        }
+    }
+
+    public object DiscoveredDevices()
+    {
+        var found = _discovery?.Snapshot() ?? Array.Empty<DiscoveredDevice>();
+        lock (_gate)
+        {
+            return found.Select(device =>
+            {
+                var peer = _settings.Peers.FirstOrDefault(p => p.DeviceId == device.DeviceId);
+                return new
+                {
+                    id = device.DeviceId, name = device.Name, platform = device.PlatformId,
+                    address = device.Address, port = device.Port,
+                    lastSeenUtc = device.LastSeenUtc,
+                    paired = peer is not null,
+                    connected = _sessions.TryGetValue(device.DeviceId, out var session) && !session.IsClosed
+                };
+            }).ToArray();
         }
     }
 
@@ -204,22 +238,35 @@ public sealed class ShareConService : IAsyncDisposable
         }
         try
         {
-            var client = new TcpClient { NoDelay = true };
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try
+            // Discovery is an unauthenticated address hint. Only save a new address
+            // after the normal authenticated handshake proves the peer identity.
+            var targets = new List<(string Host, int Port)> { (peer.Host, peer.Port) };
+            var seen = _discovery?.Snapshot().FirstOrDefault(d => d.DeviceId == deviceId);
+            if (seen is not null && !targets.Contains((seen.Address, seen.Port)))
+                targets.Add((seen.Address, seen.Port));
+            Exception? lastError = null;
+            foreach (var target in targets)
             {
-                await client.ConnectAsync(peer.Host, peer.Port, timeout.Token);
-                var stream = client.GetStream();
-                await WritePreludeAsync(stream, 2, _settings.DeviceId, timeout.Token);
-                var handshake = await SecureChannel.ConnectAsClientAsync(stream, LocalHello(),
-                    Convert.FromBase64String(peer.Secret), peer.DeviceId, timeout.Token);
-                lock (_gate)
+                var client = new TcpClient { NoDelay = true };
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(targets.Count == 1 ? 10 : 5));
+                try
                 {
-                    UpdatePeerLocked(peer, handshake.Remote);
-                    RegisterSessionLocked(client, handshake);
+                    await client.ConnectAsync(target.Host, target.Port, timeout.Token);
+                    var stream = client.GetStream();
+                    await WritePreludeAsync(stream, 2, _settings.DeviceId, timeout.Token);
+                    var handshake = await SecureChannel.ConnectAsClientAsync(stream, LocalHello(),
+                        Convert.FromBase64String(peer.Secret), peer.DeviceId, timeout.Token);
+                    lock (_gate)
+                    {
+                        peer.Host = target.Host;
+                        UpdatePeerLocked(peer, handshake.Remote);
+                        RegisterSessionLocked(client, handshake);
+                    }
+                    return;
                 }
+                catch (Exception ex) { client.Dispose(); lastError = ex; }
             }
-            catch { client.Dispose(); throw; }
+            throw lastError ?? new IOException("没有可用的设备地址");
         }
         finally { lock (_gate) _connecting.Remove(deviceId); }
     }
@@ -315,6 +362,7 @@ public sealed class ShareConService : IAsyncDisposable
                 else
                 {
                     var peer = _settings.Peers.First(p => p.DeviceId == preludeId);
+                    peer.Host = ((IPEndPoint)client.Client.RemoteEndPoint!).Address.ToString();
                     UpdatePeerLocked(peer, handshake.Remote);
                 }
                 RegisterSessionLocked(client, handshake);
@@ -557,11 +605,11 @@ public sealed class ShareConService : IAsyncDisposable
                 lock (_gate)
                     reconnect = _settings.Peers.Where(p => string.CompareOrdinal(_settings.DeviceId, p.DeviceId) < 0 &&
                         !_sessions.ContainsKey(p.DeviceId) && !_connecting.Contains(p.DeviceId)).ToArray();
-                foreach (var peer in reconnect)
+                await Task.WhenAll(reconnect.Select(async peer =>
                 {
                     try { await ConnectAsync(peer.DeviceId); }
                     catch { /* Retry at the next interval; never log input content. */ }
-                }
+                }));
             }
             catch (OperationCanceledException) { break; }
             catch (Exception ex) { Console.Error.WriteLine($"维护循环：{ex.GetType().Name}: {ex.Message}"); }
@@ -573,6 +621,7 @@ public sealed class ShareConService : IAsyncDisposable
         _stop.Cancel();
         _listener?.Stop();
         EmergencyReturn();
+        if (_discovery is not null) await _discovery.DisposeAsync();
         if (_acceptTask is not null) await _acceptTask;
         if (_maintenanceTask is not null) await _maintenanceTask;
         if (_captureStarted) _platform.StopCapture();
