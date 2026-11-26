@@ -1,0 +1,37 @@
+name: Publish v0.1.0-beta.1
+on:
+  push:
+    tags:
+      - v0.1.0-beta.1
+permissions:
+  contents: write
+concurrency:
+  group: sharecon-v0.1.0-beta.1
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Build and verify assets
+        shell: pwsh
+        run: ./packaging/release.ps1
+      - name: Create GitHub prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(
+            'artifacts/ShareCon-0.1.0-beta.1-win-x64-setup.exe',
+            'artifacts/ShareCon-macOS-Intel-x64.dmg',
+            'artifacts/ShareCon-macOS-AppleSilicon-arm64.dmg',
+            'artifacts/SHA256SUMS.txt'
+          )
+          gh release create $env:GITHUB_REF_NAME @assets --repo $env:GITHUB_REPOSITORY --verify-tag --prerelease --latest=false --title 'ShareCon v0.1.0-beta.1' --notes-file docs/release-notes-v0.1.0-beta.1.md
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub prerelease creation failed' }
