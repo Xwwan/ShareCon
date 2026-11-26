@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Text.Json;
 using ShareCon.Core;
 
 int passed = 0;
@@ -129,6 +130,56 @@ await Run("wrong pairing code rejected", async () =>
         try { await serverTask; }
         catch (Exception ex) when (ex is EndOfStreamException or IOException or OperationCanceledException) { }
     }
+});
+await Run("LAN discovery filters announcements and expires stale devices", async () =>
+{
+    using var reserved = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+    int port = ((IPEndPoint)reserved.Client.LocalEndPoint!).Port;
+    reserved.Dispose();
+    await using var discovery = new LanDiscovery(Hello("self"), port,
+        TimeSpan.FromHours(1), TimeSpan.FromMilliseconds(500));
+    discovery.Start();
+    using var sender = new UdpClient(AddressFamily.InterNetwork);
+    var destination = new IPEndPoint(IPAddress.Loopback, port);
+    async Task Send(object message) =>
+        await sender.SendAsync(JsonSerializer.SerializeToUtf8Bytes(message), destination);
+
+    await sender.SendAsync(new byte[1300], destination);
+    await sender.SendAsync("{broken"u8.ToArray(), destination);
+    await Send(new { Version = 99, Hello = Hello("wrong-version") });
+    await Send(new { Version = LanDiscovery.DiscoveryVersion, Hello = Hello("self") });
+    await Send(new { Version = LanDiscovery.DiscoveryVersion,
+        Hello = Hello("bad-name") with { Name = "bad\nname" } });
+
+    var peer = Hello("peer") with { Name = "Mac Studio", PlatformId = "macos", ListenPort = 47007 };
+    await Send(new { Version = LanDiscovery.DiscoveryVersion, Hello = peer });
+    using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+    {
+        while (!discovery.Snapshot().Any(d => d.DeviceId == "peer"))
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+    }
+    var found = discovery.Snapshot();
+    Equal(1, found.Count);
+    Equal("Mac Studio", found[0].Name);
+    Equal("macos", found[0].PlatformId);
+    Equal("127.0.0.1", found[0].Address);
+    Equal(47007, found[0].Port);
+    Check(found[0].Capabilities.Pointer);
+
+    await Send(new { Version = LanDiscovery.DiscoveryVersion,
+        Hello = peer with { Name = "Renamed Mac", ListenPort = 47008 } });
+    using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+    {
+        while (discovery.Snapshot().FirstOrDefault()?.Port != 47008)
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+    }
+    Equal("Renamed Mac", discovery.Snapshot().Single().Name);
+    await Task.Delay(650);
+    Equal(0, discovery.Snapshot().Count);
 });
 Console.WriteLine($"PASS: {passed} core tests");
 if (args.Contains("--benchmark", StringComparer.Ordinal)) await Benchmark();
