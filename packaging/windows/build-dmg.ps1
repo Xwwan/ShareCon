@@ -10,7 +10,7 @@ $tempRoot = Join-Path $repoRoot '.tmp'
 $artifactsRoot = Join-Path $repoRoot 'artifacts'
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 
-$goCommand = Get-Command go -CommandType Application -ErrorAction SilentlyContinue
+$goCommand = Get-Command go -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 $goExe = Join-Path $tempRoot 'go-tool/go/bin/go.exe'
 if ($goCommand) {
     $versionText = (& $goCommand.Source version) -join ' '
